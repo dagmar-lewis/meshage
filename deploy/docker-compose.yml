@@ -1,0 +1,82 @@
+# p2p-chat self-hosting stack: relay + push gateway + Caddy TLS termination.
+#
+# Run from the REPOSITORY ROOT (recommended, so the build context is unambiguous):
+#
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#
+# (Equivalently: `cd deploy && docker compose up -d --build` — Compose resolves
+#  every relative path in this file against the directory containing this file,
+#  i.e. deploy/, regardless of your cwd. Operator files therefore live in deploy/:
+#  .env, Caddyfile, and apns/AuthKey.p8.)
+#
+# Build contexts point at the repo root because both images build with
+# repo-root context: `docker build -f relay/Dockerfile .`
+
+name: p2pchat
+
+services:
+  relay:
+    build:
+      context: ..
+      dockerfile: relay/Dockerfile
+    image: p2pchat-relay:local
+    restart: unless-stopped
+    ports:
+      # Host port 8080 is exposed for debugging only. Normal traffic enters
+      # through caddy (80/443). On a public VPS, firewall this port or bind it
+      # to loopback ("127.0.0.1:8080:8080") once everything works.
+      # If you change RELAY_PORT in .env, change this mapping to match.
+      - "8080:8080"
+    env_file: .env
+    environment:
+      # The relay reaches the push gateway over the compose network. This
+      # intentionally overrides any RELAY_PUSH_GATEWAY_URL set in .env.
+      RELAY_PUSH_GATEWAY_URL: http://push-gateway:8081
+    volumes:
+      # Inboxes + attachment blob store (TTL-cleared by the relay).
+      - relay-data:/data
+    depends_on:
+      - push-gateway
+
+  push-gateway:
+    build:
+      context: ..
+      dockerfile: push-gateway/Dockerfile
+    image: p2pchat-push-gateway:local
+    restart: unless-stopped
+    # No `ports:` — the gateway is reachable only inside the compose network,
+    # as http://push-gateway:8081. Do not expose it publicly; the relay calls
+    # it internally and apps reach the relay, not the gateway.
+    env_file: .env
+    environment:
+      APNS_KEY_PATH: /apns/AuthKey.p8
+    volumes:
+      # Device-token registrations (fingerprint -> APNs token mapping).
+      - push-data:/data
+      # Apple APNs token-signing key (Plan §8). OPTIONAL: only needed if you
+      # want push notifications. The file must exist BEFORE `docker compose up`
+      # — if the source file is missing, Docker silently creates an empty
+      # directory instead, and the gateway will fail to load the key.
+      # If you run without push, comment out this mount, the APNS_* block in
+      # .env, and delete the gateway service's key path override above.
+      - ./apns/AuthKey.p8:/apns/AuthKey.p8:ro
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data   # Let's Encrypt certificates + ACME account keys
+      - caddy_config:/config
+    depends_on:
+      - relay
+
+volumes:
+  relay-data:
+  push-data:
+  caddy_data:
+  caddy_config:

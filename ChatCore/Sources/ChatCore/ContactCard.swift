@@ -1,0 +1,159 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+/// Contact card v2 (PLAN §2): identity pubkey + fingerprint, display alias,
+/// relay URL, endpoint hints, optional Tailscale share-invite link.
+///
+/// Transport-independent identity bootstrap — the same card works whether the
+/// peers will ever connect via Tailscale, NetBird, plain WireGuard, or LAN only.
+public struct ContactCard: Codable, Sendable, Equatable {
+    /// Card format version (2 per plan).
+    public var v: Int
+    /// Identity public bundle (base64 canonical encoding).
+    public var pub: String
+    /// Display alias — cosmetic only.
+    public var alias: String
+    /// Preferred relay URL (https), used for store-and-forward.
+    public var relay: String?
+    /// Reachability hints, ordered by owner's preference.
+    public var endpoints: [Endpoint]
+    /// Optional Tailscale node-share invite for this chat node.
+    public var tailscaleInvite: String?
+
+    enum CodingKeys: String, CodingKey {
+        case v, pub, alias, relay, endpoints
+        case tailscaleInvite = "tsInvite"
+    }
+
+    public init(
+        pub: String,
+        alias: String,
+        relay: String? = nil,
+        endpoints: [Endpoint] = [],
+        tailscaleInvite: String? = nil
+    ) {
+        self.v = 2
+        self.pub = pub
+        self.alias = alias
+        self.relay = relay
+        self.endpoints = endpoints
+        self.tailscaleInvite = tailscaleInvite
+    }
+
+    // MARK: Derived
+
+    /// Decoded identity bundle. Fails the card if malformed.
+    public var identity: IdentityPublicBundle? {
+        IdentityPublicBundle(base64: pub)
+    }
+
+    /// Validate structure: decodeable bundle, sane alias, plausible relay URL.
+    public func validate() throws {
+        guard identity != nil else {
+            throw ChatCoreError.cardDecodeFailure("identity bundle malformed")
+        }
+        guard !alias.isEmpty, alias.count <= 64 else {
+            throw ChatCoreError.cardDecodeFailure("alias must be 1–64 characters")
+        }
+        if let relay, !(relay.hasPrefix("https://") || relay.hasPrefix("http://")) {
+            throw ChatCoreError.cardDecodeFailure("relay URL must be http(s)")
+        }
+    }
+}
+
+/// Encode/decode cards for QR codes, share sheets, and short links.
+public enum CardCodec {
+
+    /// URL scheme for QR payloads: `p2pchat://card?d=<base64url(json)>`.
+    /// Base64url keeps QR payload compact and alphanumeric-heavy.
+    public static func qrPayload(for card: ContactCard) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let json = try encoder.encode(card)
+        let b64 = json.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return "p2pchat://card?d=\(b64)"
+    }
+
+    /// Parse a scanned string. Accepts the QR scheme, a bare base64/json card,
+    /// or a short-link URL (returned as `.link` for the caller to fetch).
+    public enum Parsed: Sendable, Equatable {
+        case card(ContactCard)
+        case link(URL)
+    }
+
+    public static func parse(_ raw: String) throws -> Parsed {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trimmed.hasPrefix("p2pchat://card") {
+            guard let url = URL(string: trimmed),
+                  let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  let d = components.queryItems?.first(where: { $0.name == "d" })?.value else {
+                throw ChatCoreError.cardDecodeFailure("bad card URL")
+            }
+            return .card(try decodeBase64URL(d))
+        }
+
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            guard let url = URL(string: trimmed) else {
+                throw ChatCoreError.cardDecodeFailure("bad link URL")
+            }
+            // Short link or direct .json card URL — caller fetches it.
+            return .link(url)
+        }
+
+        // Bare payload (base64url/base64 or raw JSON).
+        if trimmed.hasPrefix("{") {
+            return .card(try decodeJSON(Data(trimmed.utf8)))
+        }
+        return .card(try decodeBase64URL(trimmed))
+    }
+
+    /// Fetch a short-link / hosted card and parse it. Uses the completion-based
+    /// API wrapped in a continuation — identical behavior on macOS/iOS and Linux.
+    public static func fetch(_ url: URL) async throws -> ContactCard {
+        let (data, response): (Data, URLResponse) = try await withCheckedThrowingContinuation { continuation in
+            URLSession.shared.dataTask(with: url) { data, response, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let data, let response {
+                    continuation.resume(returning: (data, response))
+                } else {
+                    continuation.resume(throwing: ChatCoreError.cardDecodeFailure("empty card response"))
+                }
+            }.resume()
+        }
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw ChatCoreError.cardDecodeFailure("card link fetch failed")
+        }
+        // Hosted card may be JSON or the QR payload form.
+        if let text = String(data: data, encoding: .utf8) {
+            if text.contains("\"pub\"") { return try decodeJSON(data) }
+            return try decodeBase64URL(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        throw ChatCoreError.cardDecodeFailure("card link returned no text")
+    }
+
+    // MARK: Internals
+
+    static func decodeJSON(_ data: Data) throws -> ContactCard {
+        let card = try JSONDecoder().decode(ContactCard.self, from: data)
+        try card.validate()
+        return card
+    }
+
+    static func decodeBase64URL(_ s: String) throws -> ContactCard {
+        var b64 = s
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 { b64 += "=" }
+        guard let data = Data(base64Encoded: b64) else {
+            throw ChatCoreError.cardDecodeFailure("payload is not base64")
+        }
+        return try decodeJSON(data)
+    }
+}

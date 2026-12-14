@@ -1,0 +1,33 @@
+# p2p-chat relay — TLS termination for the VPS + domain exposure mode
+# (PLAN §7, mode 1; see deploy/README.md and docs/self-host-guide.md).
+#
+# Setup: replace both occurrences of chat.example.com with your DNS name.
+# Caddy obtains and renews the Let's Encrypt certificate automatically —
+# port 80 must be reachable for the ACME HTTP-01 challenge (Caddy redirects
+# it to HTTPS on its own).
+#
+# WebSocket note: Caddy 2's reverse_proxy handles the HTTP/1.1 Upgrade
+# handshake transparently — no extra headers, `flush_interval`, or
+# `without` blocks are needed for the relay's /ws endpoint. Plain streaming
+# responses (GET /health, /blob/:id) work identically.
+
+chat.example.com {
+	reverse_proxy relay:8080
+}
+
+# --- Optional: serve the push gateway on its own subdomain -----------------
+# NOT required by default. The relay calls the gateway internally over the
+# compose network (http://push-gateway:8081), and apps never talk to the
+# gateway directly. Uncomment only if you want outside access for your own
+# monitoring/debugging; if you do, keep it behind an auth mechanism and make
+# sure GATEWAY_SHARED_SECRET is set and strong.
+#
+# push.example.com {
+# 	reverse_proxy push-gateway:8081
+# }
+
+# --- Optional: Tailscale Funnel variant -------------------------------------
+# Funnel already terminates TLS for <node>.<tailnet>.ts.net with a valid
+# publicly-trusted certificate, so a Caddy layer behind it is unnecessary
+# (and the funnel can only expose ports 443/8443/10000). For the Funnel path
+# use deploy/funnel-setup.sh and point the app at the printed ts.net URL.

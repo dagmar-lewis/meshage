@@ -1,0 +1,12 @@
+# Docker per-Dockerfile ignore (BuildKit): used automatically when building
+# with `-f relay/Dockerfile` from the repo root. Paths are context-relative.
+**/.git
+**/.build
+**/.swiftpm
+app/
+docs/
+deploy/
+push-gateway/
+**/*.md
+relay/Dockerfile
+relay/.dockerignore

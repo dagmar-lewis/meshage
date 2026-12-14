@@ -1,0 +1,34 @@
+# macOS
+.DS_Store
+
+# Swift / Xcode
+.build/
+DerivedData/
+build/
+*.xcodeproj
+*.xcworkspace
+*.xcuserstate
+*.xcuserdatad
+*.pbxuser
+*.mode1v3
+*.mode2v3
+.swiftpm/
+
+# SPM — keep Package.resolved committed; ignore local scratch
+*.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/
+
+# Docker / deploy secrets
+.env
+*.env
+deploy/volumes/
+deploy/apns/
+relay/volumes/
+push-gateway/volumes/
+
+# Local verification artifacts
+app/screenshots/
+screenshots/
+
+# Editor
+.vscode/
+.idea/

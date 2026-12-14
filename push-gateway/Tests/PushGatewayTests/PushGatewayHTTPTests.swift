@@ -1,0 +1,192 @@
+import ChatCore
+import Foundation
+import Vapor
+import XCTVapor
+import XCTest
+@testable import PushGateway
+
+/// HTTP integration over Vapor's in-memory test transport (PLAN §8 API):
+/// register + push with a counting sender, shared-secret enforcement,
+/// validation and the unregistered-token prune path.
+final class PushGatewayHTTPTests: XCTestCase {
+    private var app: Application!
+    private var services: GatewayServices!
+    private var sender: CountingPushSender!
+    private var dataDir: URL!
+
+    override func setUp() async throws {
+        dataDir = TestSupport.tempDir()
+        sender = CountingPushSender()
+        services = TestSupport.makeServices(dataDir: dataDir, sender: sender)
+        app = try await Application.make(.testing)
+        try await PushGatewayEntryPoint.configure(app, services: services)
+    }
+
+    override func tearDown() async throws {
+        try await app.asyncShutdown()
+        try? FileManager.default.removeItem(at: dataDir)
+    }
+
+    // MARK: Test transport helpers
+
+    private func perform(
+        _ method: HTTPMethod,
+        _ path: String,
+        headers: HTTPHeaders = [:],
+        body: ByteBuffer = ByteBuffer()
+    ) async throws -> TestingHTTPResponse {
+        let tester = try app.testable()
+        let request = XCTHTTPRequest(
+            method: method,
+            url: URI(string: "/" + path),
+            headers: headers,
+            body: body
+        )
+        return try await tester.performTest(request: request)
+    }
+
+    private func performJSON(
+        _ method: HTTPMethod,
+        _ path: String,
+        _ payload: some Encodable,
+        headers: HTTPHeaders = [:]
+    ) async throws -> TestingHTTPResponse {
+        var headers = headers
+        headers.replaceOrAdd(name: .contentType, value: "application/json")
+        let data = try JSONEncoder().encode(payload)
+        return try await perform(method, path, headers: headers, body: ByteBuffer(bytes: [UInt8](data)))
+    }
+
+    // MARK: Health
+
+    func testHealth() async throws {
+        let res = try await perform(.GET, "health")
+        XCTAssertEqual(res.status, .ok)
+        let decoded = try JSONDecoder().decode(GatewayHealthResponse.self, from: Data(res.body.readableBytesView))
+        XCTAssertEqual(decoded.ok, true)
+        XCTAssertEqual(decoded.version, 1)
+    }
+
+    // MARK: Register
+
+    func testRegisterUpsertsToken() async throws {
+        let routingID = String(repeating: "a", count: 64)
+        let res = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "feedface0011"))
+        XCTAssertEqual(res.status, .ok)
+        let decoded = try JSONDecoder().decode(RegisterAckResponse.self, from: Data(res.body.readableBytesView))
+        XCTAssertTrue(decoded.ok)
+        let tokens = await services.tokens.tokens(for: routingID)
+        XCTAssertEqual(tokens, ["feedface0011"])
+    }
+
+    func testRegisterRejectsBadRoutingID() async throws {
+        let res = try await performJSON(.POST, "register", PushRegisterRequest(routingID: "not-hex", token: "feedface0011"))
+        XCTAssertEqual(res.status, .badRequest)
+    }
+
+    func testRegisterRejectsBadToken() async throws {
+        let res = try await performJSON(.POST, "register", PushRegisterRequest(routingID: String(repeating: "a", count: 64), token: "zzzz-not-hex"))
+        XCTAssertEqual(res.status, .badRequest)
+    }
+
+    // MARK: Push
+
+    func testPushSendsToAllRegisteredTokens() async throws {
+        let routingID = String(repeating: "b", count: 64)
+        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "feedface0001"))
+        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "feedface0002"))
+
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: routingID, relayURL: "https://relay.example"))
+        XCTAssertEqual(res.status, .ok)
+        let decoded = try JSONDecoder().decode(PushResultResponse.self, from: Data(res.body.readableBytesView))
+        XCTAssertEqual(decoded.sent, 2)
+        let sends = await sender.recorded()
+        XCTAssertEqual(sends.count, 2)
+        XCTAssertTrue(sends.allSatisfy { $0.routingID == routingID })
+    }
+
+    func testPushUnknownRoutingIDSendsNothing() async throws {
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: String(repeating: "c", count: 64), relayURL: nil))
+        XCTAssertEqual(res.status, .ok)
+        let decoded = try JSONDecoder().decode(PushResultResponse.self, from: Data(res.body.readableBytesView))
+        XCTAssertEqual(decoded.sent, 0)
+        let sends = await sender.recorded()
+        XCTAssertTrue(sends.isEmpty)
+    }
+
+    func testPushPrunesUnregisteredTokens() async throws {
+        let routingID = String(repeating: "d", count: 64)
+        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "deadbeef01"))
+        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "cafebabe02"))
+        await sender.failUnregistered("deadbeef01")
+
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: routingID, relayURL: nil))
+        XCTAssertEqual(res.status, .ok)
+        let decoded = try JSONDecoder().decode(PushResultResponse.self, from: Data(res.body.readableBytesView))
+        XCTAssertEqual(decoded.sent, 1)
+        let tokens = await services.tokens.tokens(for: routingID)
+        XCTAssertEqual(tokens, ["cafebabe02"])
+    }
+
+    func testPushRejectsBadRoutingID() async throws {
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: "nope", relayURL: nil))
+        XCTAssertEqual(res.status, .badRequest)
+    }
+
+    // MARK: Shared secret
+
+    func testSharedSecretEnforced() async throws {
+        // Separate app instance with a configured shared secret.
+        let dir = TestSupport.tempDir()
+        let counting = CountingPushSender()
+        let secured = TestSupport.makeServices(dataDir: dir, mutate: { config in
+            config.sharedSecret = "sekrit"
+        }, sender: counting)
+        let securedApp = try await Application.make(.testing)
+        try await PushGatewayEntryPoint.configure(securedApp, services: secured)
+
+        func call(_ path: String, secret: String?, routingID: String = String(repeating: "e", count: 64)) async throws -> TestingHTTPResponse {
+            var headers = HTTPHeaders()
+            if let secret {
+                headers.add(name: "X-Shared-Secret", value: secret)
+            }
+            let data: Data
+            if path == "push" {
+                data = try JSONEncoder().encode(PushHookRequest(routingID: routingID, relayURL: nil))
+            } else {
+                data = try JSONEncoder().encode(PushRegisterRequest(routingID: routingID, token: "feedface0099"))
+            }
+            headers.replaceOrAdd(name: .contentType, value: "application/json")
+            let tester = try securedApp.testable()
+            let request = XCTHTTPRequest(
+                method: .POST,
+                url: URI(string: "/" + path),
+                headers: headers,
+                body: ByteBuffer(bytes: [UInt8](data))
+            )
+            return try await tester.performTest(request: request)
+        }
+
+        // Missing and wrong secrets are rejected on both endpoints.
+        let registerNoSecret = try await call("register", secret: nil)
+        XCTAssertEqual(registerNoSecret.status, .unauthorized)
+        let registerWrongSecret = try await call("register", secret: "wrong")
+        XCTAssertEqual(registerWrongSecret.status, .unauthorized)
+        let pushNoSecret = try await call("push", secret: nil)
+        XCTAssertEqual(pushNoSecret.status, .unauthorized)
+
+        // The right secret passes.
+        let registerOK = try await call("register", secret: "sekrit")
+        XCTAssertEqual(registerOK.status, .ok)
+        let pushOK = try await call("push", secret: "sekrit")
+        XCTAssertEqual(pushOK.status, .ok)
+
+        try? await securedApp.asyncShutdown()
+    }
+
+    func testNoSharedSecretConfiguredMeansOpen() async throws {
+        // The default services have no shared secret: headerless calls work.
+        let res = try await performJSON(.POST, "register", PushRegisterRequest(routingID: String(repeating: "1", count: 64), token: "feedface0011"))
+        XCTAssertEqual(res.status, .ok)
+    }
+}

@@ -1,0 +1,206 @@
+import ChatCore
+import Foundation
+import Logging
+import Vapor
+
+/// Service container shared by routes, the WebSocket hub and the cleanup job.
+/// Tests inject doubles through the optional parameters.
+struct RelayServices: Sendable {
+    let config: RelayConfig
+    let logger: Logger
+    let inbox: InboxStore
+    let blobs: BlobStore
+    let registrations: RegistrationStore
+    let registerLimiter: RateLimiter
+    let blobLimiter: RateLimiter
+    let wsMessageLimiter: RateLimiter
+    let push: PushNotifying
+    let hub: WebSocketHub
+
+    init(
+        config: RelayConfig,
+        logger: Logger,
+        inbox: InboxStore? = nil,
+        blobs: BlobStore? = nil,
+        registrations: RegistrationStore? = nil,
+        registerLimiter: RateLimiter? = nil,
+        blobLimiter: RateLimiter? = nil,
+        wsMessageLimiter: RateLimiter? = nil,
+        push: PushNotifying? = nil
+    ) {
+        let dataDir = URL(fileURLWithPath: config.dataDir)
+        let inbox = inbox ?? InboxStore(dataDir: dataDir)
+        let blobs = blobs ?? BlobStore(dataDir: dataDir)
+        let registrations = registrations ?? RegistrationStore(dataDir: dataDir)
+        let registerLimiter = registerLimiter ?? RateLimiter(perMinute: config.registerBurstPerMinute)
+        let blobLimiter = blobLimiter ?? RateLimiter(perMinute: config.blobBurstPerMinute)
+        let wsMessageLimiter = wsMessageLimiter ?? RateLimiter(perMinute: config.wsMessageBurstPerMinute)
+        let push = push ?? RelayPushHook.make(config: config, logger: logger)
+        self.config = config
+        self.logger = logger
+        self.inbox = inbox
+        self.blobs = blobs
+        self.registrations = registrations
+        self.registerLimiter = registerLimiter
+        self.blobLimiter = blobLimiter
+        self.wsMessageLimiter = wsMessageLimiter
+        self.push = push
+        self.hub = WebSocketHub(
+            inbox: inbox,
+            registrations: registrations,
+            limiter: wsMessageLimiter,
+            push: push,
+            config: config,
+            logger: logger
+        )
+    }
+}
+
+/// HTTP surface (PLAN §7): health, signed registration, blob store, WebSocket.
+/// All handlers are written against `RelayServices` so they are identical in
+/// production and tests.
+func routes(_ app: Application, services: RelayServices) throws {
+    // MARK: Health
+
+    app.get("health") { _ in
+        HealthResponse(ok: true, version: 1)
+    }
+
+    // MARK: Registration (PLAN §7: signed registration by identity key)
+
+    app.post("register") { req async throws -> RegisterResponse in
+        guard await services.registerLimiter.allow(req.remoteAddress?.ipAddress ?? "unknown") else {
+            throw Abort(.tooManyRequests, reason: "registration rate limited")
+        }
+        let body: RegisterRequestBody
+        do {
+            body = try req.content.decode(RegisterRequestBody.self)
+        } catch {
+            throw Abort(.badRequest, reason: "malformed registration payload")
+        }
+        guard let bundle = IdentityPublicBundle(base64: body.pub),
+              let sig = Data(base64Encoded: body.sig),
+              !Fingerprint.routingID(for: bundle).isEmpty else {
+            throw Abort(.badRequest, reason: "identity bundle malformed")
+        }
+        // The signature covers the fixed UTF-8 string "register".
+        guard bundle.verify(signature: sig, over: Data("register".utf8)) else {
+            throw Abort(.badRequest, reason: "signature invalid")
+        }
+        do {
+            let routingID = try await services.registrations.register(bundle)
+            return RegisterResponse(ok: true, routingID: routingID)
+        } catch {
+            throw Abort(.internalServerError, reason: "registration could not be persisted")
+        }
+    }
+
+    // MARK: Blobs (PLAN §5/§7: opaque encrypted attachments, UUID-addressed, TTL)
+
+    app.get("blob", ":id") { req async throws -> Response in
+        let id = req.parameters.get("id") ?? ""
+        guard await services.blobLimiter.allow(req.remoteAddress?.ipAddress ?? "unknown") else {
+            throw Abort(.tooManyRequests, reason: "blob rate limited")
+        }
+        do {
+            let data = try await services.blobs.get(id: id, ttlDays: services.config.ttlDays)
+            var response = Response(status: .ok, body: .init(data: data))
+            response.headers.replaceOrAdd(name: .contentType, value: "application/octet-stream")
+            return response
+        } catch BlobError.invalidID {
+            throw Abort(.badRequest, reason: "blob id must be a canonical UUID")
+        } catch BlobError.notFound {
+            throw Abort(.notFound, reason: "blob absent or expired")
+        }
+    }
+
+    app.put("blob", ":id") { req async throws -> Response in
+        let id = req.parameters.get("id") ?? ""
+        guard await services.blobLimiter.allow(req.remoteAddress?.ipAddress ?? "unknown") else {
+            throw Abort(.tooManyRequests, reason: "blob rate limited")
+        }
+        // Signed-identity auth (PLAN §7 abuse controls): X-Chat-Sender carries
+        // the identity bundle, X-Chat-Sig signs "PUT:<id>" with its key.
+        guard let senderB64 = req.headers.first(name: "X-Chat-Sender"),
+              let bundle = IdentityPublicBundle(base64: senderB64),
+              let sigB64 = req.headers.first(name: "X-Chat-Sig"),
+              let sig = Data(base64Encoded: sigB64),
+              !Fingerprint.routingID(for: bundle).isEmpty,
+              bundle.verify(signature: sig, over: Data("PUT:\(id)".utf8)) else {
+            throw Abort(.unauthorized, reason: "missing or invalid X-Chat-Sender/X-Chat-Sig headers")
+        }
+        guard await services.registrations.isRegistered(Fingerprint.routingID(for: bundle)) else {
+            throw Abort(.forbidden, reason: "sender is not a registered identity")
+        }
+        guard let data = req.body.data.map({ Data($0.readableBytesView) }) else {
+            throw Abort(.badRequest, reason: "empty blob body")
+        }
+        do {
+            try await services.blobs.put(id: id, data: data, maxBytes: services.config.maxBlobBytes)
+            return Response(status: .created)
+        } catch BlobError.invalidID {
+            throw Abort(.badRequest, reason: "blob id must be a canonical UUID")
+        } catch BlobError.tooLarge(let size, let limit) {
+            throw Abort(.payloadTooLarge, reason: "blob size \(size) exceeds limit \(limit)")
+        }
+    }
+
+    // MARK: WebSocket (PLAN §7 relay protocol)
+
+    app.webSocket("ws") { req, ws in
+        let hub = services.hub
+        let socket = VaporClientSocket(ws: ws, peer: req.remoteAddress?.ipAddress ?? "unknown")
+        Task { await hub.accept(socket: socket) }
+        // Clients send one UTF-8 JSON envelope per TEXT frame; binary frames are
+        // accepted too so either framing reaches the hub.
+        ws.onText { _, text in
+            Task { await hub.handleFrame(Data(text.utf8), from: socket) }
+        }
+        ws.onBinary { _, buffer in
+            let frame = Data(buffer.readableBytesView)
+            Task { await hub.handleFrame(frame, from: socket) }
+        }
+        ws.onClose.whenComplete { _ in
+            Task { await hub.disconnect(socket: socket) }
+        }
+    }
+}
+
+/// Adapts a Vapor `WebSocket` to the hub's transport-agnostic `ClientSocket`.
+final class VaporClientSocket: ClientSocket, @unchecked Sendable {
+    let connectionID = UUID().uuidString
+    let peer: String
+
+    private let ws: WebSocket
+
+    init(ws: WebSocket, peer: String) {
+        self.ws = ws
+        self.peer = peer
+    }
+
+    func send(_ data: Data) async {
+        // Fire-and-forget write; connection errors surface via onClose.
+        ws.send(data, promise: nil)
+    }
+
+    func close() async {
+        try? await ws.close()
+    }
+}
+
+// MARK: Response / request bodies
+
+struct HealthResponse: Content {
+    let ok: Bool
+    let version: Int
+}
+
+struct RegisterRequestBody: Codable {
+    let pub: String
+    let sig: String
+}
+
+struct RegisterResponse: Content {
+    let ok: Bool
+    let routingID: String
+}

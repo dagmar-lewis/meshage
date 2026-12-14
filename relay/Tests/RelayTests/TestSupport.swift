@@ -1,0 +1,103 @@
+import ChatCore
+import Foundation
+import Logging
+@testable import Relay
+
+/// Shared helpers for relay tests: fresh temp dirs, service wiring, signed
+/// envelopes, and in-memory socket doubles for hub tests.
+enum TestSupport {
+    /// Unique temp dir per call — Swift Testing runs suites in parallel.
+    static func tempDir() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("relay-tests-\(UUID().uuidString)", isDirectory: true)
+    }
+
+    /// Build a full services container pointed at a temp dir.
+    static func makeServices(
+        dataDir: URL,
+        mutate: (inout RelayConfig) -> Void = { _ in },
+        push: PushNotifying? = nil
+    ) -> RelayServices {
+        var config = RelayConfig()
+        config.dataDir = dataDir.path
+        mutate(&config)
+        return RelayServices(config: config, logger: Logger(label: "relay-tests"), push: push)
+    }
+
+    /// Register a software identity directly in the store.
+    @discardableResult
+    static func register(_ services: RelayServices, _ keystore: SoftwareIdentityKeystore) async throws -> String {
+        try await services.registrations.register(keystore.publicBundle)
+    }
+
+    /// Build a signed envelope from a software identity.
+    static func signedEnvelope(
+        from sender: SoftwareIdentityKeystore,
+        type: EnvelopeType,
+        to recipient: IdentityPublicBundle? = nil,
+        body: Data? = nil
+    ) throws -> Envelope {
+        var envelope = Envelope(type: type, to: recipient?.base64, sender: sender.publicBundle.base64, body: body)
+        try envelope.sign(with: sender)
+        return envelope
+    }
+
+    /// Decode a relay error frame `{"relayError":..., "detail":...}`.
+    static func relayError(from data: Data) throws -> (code: String, detail: String) {
+        struct Frame: Codable {
+            let relayError: String
+            let detail: String
+        }
+        let frame = try JSONDecoder().decode(Frame.self, from: data)
+        return (frame.relayError, frame.detail)
+    }
+}
+
+/// In-memory socket double for hub tests: records everything the hub sends.
+actor MockClientSocket: ClientSocket {
+    nonisolated let connectionID = UUID().uuidString
+    nonisolated let peer: String
+
+    private var sent: [Data] = []
+    private var closed = false
+
+    init(peer: String = "test-peer") {
+        self.peer = peer
+    }
+
+    func send(_ data: Data) {
+        sent.append(data)
+    }
+
+    func close() {
+        closed = true
+    }
+
+    var frames: [Data] { sent }
+    var isClosed: Bool { closed }
+    var frameCount: Int { sent.count }
+
+    /// Bounded poll until at least `count` frames arrived (hub work happens
+    /// on the hub actor; this avoids continuation plumbing in tests).
+    func waitForFrames(_ count: Int, timeout: Duration = .seconds(5)) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if sent.count >= count { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return sent.count >= count
+    }
+}
+
+/// Push-hook double that records which routing IDs were notified.
+actor RecordingPushNotifier: PushNotifying {
+    private var notified: [String] = []
+
+    func notifyOffline(routingID: String) async {
+        notified.append(routingID)
+    }
+
+    var recorded: [String] {
+        notified
+    }
+}

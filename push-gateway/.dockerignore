@@ -1,0 +1,12 @@
+# Applies when the build context is the repo root (`docker build -f push-gateway/Dockerfile .`).
+# Only ChatCore and push-gateway sources are needed to build the gateway image.
+**/.git
+**/.build
+**/.swiftpm
+app/
+docs/
+deploy/
+relay/
+**/*.md
+push-gateway/Dockerfile
+push-gateway/.dockerignore
