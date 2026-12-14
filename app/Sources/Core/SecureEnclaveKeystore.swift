@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import CryptoKit
 import Foundation
 import Security
@@ -18,7 +18,7 @@ enum KeyMaterial {
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
             kSecAttrKeySizeInBits as String: 256,
             kSecAttrIsPermanent as String: true,
-            kSecAttrApplicationTag as String: "app.p2pchat.key.signing",
+            kSecAttrApplicationTag as String: "app.meshage.key.signing",
         ]
         if secureEnclave {
             var error: Unmanaged<CFError>?
@@ -27,11 +27,11 @@ enum KeyMaterial {
                 kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
                 .privateKeyUsage,
                 &error
-            ) else { throw ChatCoreError.cryptoFailure("access control creation failed") }
+            ) else { throw MeshCoreError.cryptoFailure("access control creation failed") }
             attrs[kSecAttrTokenID as String] = kSecAttrTokenIDSecureEnclave
             attrs[kSecAttrAccessControl as String] = access
             guard let key = SecKeyCreateRandomKey(attrs as CFDictionary, &error) else {
-                throw ChatCoreError.cryptoFailure("signing key generation failed")
+                throw MeshCoreError.cryptoFailure("signing key generation failed")
             }
             return key
         }
@@ -48,20 +48,20 @@ enum KeyMaterial {
             kSecAttrIsPermanent as String: false,
         ]
         guard let key = SecKeyCreateRandomKey(genAttrs as CFDictionary, &error) else {
-            throw ChatCoreError.cryptoFailure("signing key generation failed")
+            throw MeshCoreError.cryptoFailure("signing key generation failed")
         }
         guard let publicKey = SecKeyCopyPublicKey(key),
               let spki = try? CertificateBuilder.spkiDER(for: publicKey) else {
-            throw ChatCoreError.cryptoFailure("signing public key export failed")
+            throw MeshCoreError.cryptoFailure("signing public key export failed")
         }
         let label = Data(Insecure.SHA1.hash(data: spki))
         SecItemDelete([
             kSecClass as String: kSecClassKey,
-            kSecAttrApplicationTag as String: "app.p2pchat.key.signing",
+            kSecAttrApplicationTag as String: "app.meshage.key.signing",
         ] as CFDictionary)
         let addAttrs: [String: Any] = [
             kSecClass as String: kSecClassKey,
-            kSecAttrApplicationTag as String: "app.p2pchat.key.signing",
+            kSecAttrApplicationTag as String: "app.meshage.key.signing",
             kSecAttrApplicationLabel as String: label,
             kSecAttrIsPermanent as String: true, // without this, only a reference is stored — no private bytes
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
@@ -69,7 +69,7 @@ enum KeyMaterial {
         ]
         let status = SecItemAdd(addAttrs as CFDictionary, nil)
         guard status == errSecSuccess else {
-            throw ChatCoreError.cryptoFailure("signing key persistence failed (\(status))")
+            throw MeshCoreError.cryptoFailure("signing key persistence failed (\(status))")
         }
         return key
     }
@@ -79,7 +79,7 @@ enum KeyMaterial {
         let query: [String: Any] = [
             kSecClass as String: kSecClassKey,
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecAttrApplicationTag as String: "app.p2pchat.key.signing",
+            kSecAttrApplicationTag as String: "app.meshage.key.signing",
             kSecReturnRef as String: true,
         ]
         var result: AnyObject?
@@ -93,7 +93,7 @@ enum KeyMaterial {
         guard let sig = SecKeyCreateSignature(
             key, .ecdsaSignatureMessageX962SHA256, data as CFData, &error
         ) as Data? else {
-            throw ChatCoreError.cryptoFailure("signing failed")
+            throw MeshCoreError.cryptoFailure("signing failed")
         }
         return sig
     }
@@ -102,7 +102,7 @@ enum KeyMaterial {
         var error: Unmanaged<CFError>?
         guard let publicKey = SecKeyCopyPublicKey(signingKey),
               let signingRaw = SecKeyCopyExternalRepresentation(publicKey, &error) as Data? else {
-            throw ChatCoreError.cryptoFailure("signing public key export failed")
+            throw MeshCoreError.cryptoFailure("signing public key export failed")
         }
         let signingPub = try P256.Signing.PublicKey(x963Representation: signingRaw)
         return IdentityPublicBundle(signing: signingPub, agreement: agreementKey)
@@ -125,7 +125,7 @@ enum KeyMaterial {
                 kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
                 .privateKeyUsage,
                 &error
-            ) else { throw ChatCoreError.cryptoFailure("access control creation failed") }
+            ) else { throw MeshCoreError.cryptoFailure("access control creation failed") }
             let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
             return GeneratedAgreement(
                 source: SecureEnclaveAgreementKey(privateKey: key),
@@ -182,7 +182,7 @@ struct SecKeyKeystore: IdentityKeystore {
 
     func seal(_ plaintext: Data, to recipient: IdentityPublicBundle, info: Data) throws -> SealedBody {
         guard let peerKey = recipient.agreementKey else {
-            throw ChatCoreError.cryptoFailure("recipient agreement key malformed")
+            throw MeshCoreError.cryptoFailure("recipient agreement key malformed")
         }
         var sender = try HPKE.Sender(
             recipientKey: peerKey,
@@ -194,6 +194,6 @@ struct SecKeyKeystore: IdentityKeystore {
     }
 
     func open(_ body: SealedBody, info: Data) throws -> Data {
-        throw ChatCoreError.cryptoFailure("open via PairwiseSession")
+        throw MeshCoreError.cryptoFailure("open via PairwiseSession")
     }
 }

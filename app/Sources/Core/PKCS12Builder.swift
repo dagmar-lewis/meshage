@@ -49,7 +49,7 @@ enum PKCS12Builder {
             encSalt.withUnsafeBytes { saltPtr in
                 _ = CCKeyDerivationPBKDF(
                     CCPBKDFAlgorithm(kCCPBKDF2),
-                    "p2pchat", "p2pchat".count,
+                    "meshage", "meshage".count,
                     saltPtr.baseAddress, encSalt.count,
                     CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
                     2048,
@@ -111,7 +111,7 @@ enum PKCS12Builder {
         var error: Unmanaged<CFError>?
         let raw = SecKeyCopyExternalRepresentation(key, &error) as Data?
         guard let raw, raw.count == 97 || raw.count == 32 else {
-            print("p2pchat-cert: private key export gave \(raw.map { $0.count } ?? -1) bytes: \(error.map { String(describing: $0.takeRetainedValue()) } ?? "no error")")
+            print("meshage-cert: private key export gave \(raw.map { $0.count } ?? -1) bytes: \(error.map { String(describing: $0.takeRetainedValue()) } ?? "no error")")
             throw P12Error.keyExportFailed
         }
         let scalar: Data
@@ -144,7 +144,7 @@ enum PKCS12Builder {
     private static func macData(authSafeData: Data, salt: Data, iterations: Int) -> Data {
         // MAC key via the PKCS#12 KDF (Appendix B), then HMAC-SHA1 over the
         // authenticated-safe DER. MacData = { mac DigestInfo, macSalt, iterations }.
-        let key = pkcs12KDF(password: "p2pchat", salt: salt, iterations: iterations, id: 3, length: 20)
+        let key = pkcs12KDF(password: "meshage", salt: salt, iterations: iterations, id: 3, length: 20)
         let digest = HMAC<Insecure.SHA1>.authenticationCode(for: authSafeData, using: SymmetricKey(data: key))
         let digestInfo = sequence([
             sequence([oid(oidSHA1), null()]),

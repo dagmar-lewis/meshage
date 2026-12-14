@@ -4,12 +4,12 @@
 <dict>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
-		<string>app.p2pchat.refresh</string>
+		<string>app.meshage.refresh</string>
 	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>P2P Chat</string>
+	<string>Meshage</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -33,7 +33,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Scan a contact card QR code to add someone securely.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>P2P Chat finds nearby contacts on your Wi-Fi to deliver messages directly between devices, without any server.</string>
+	<string>Meshage finds nearby contacts on your Wi-Fi to deliver messages directly between devices, without any server.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>

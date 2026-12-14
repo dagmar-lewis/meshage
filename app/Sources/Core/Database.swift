@@ -19,7 +19,7 @@ final class AppDatabase: Sendable {
 
     static func appSupportURL() -> URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("p2pchat.sqlite")
+            .appendingPathComponent("meshage.sqlite")
     }
 
     static func inMemory() throws -> AppDatabase {

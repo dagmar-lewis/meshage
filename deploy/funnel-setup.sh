@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tailscale Funnel setup for a self-hosted p2p-chat relay on a home box with
+# Tailscale Funnel setup for a self-hosted meshage relay on a home box with
 # no port forwarding (PLAN §7 exposure mode 2). See docs/self-host-guide.md,
 # Option B.
 #

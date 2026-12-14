@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import Combine
 import Foundation
 import GRDB
@@ -234,7 +234,7 @@ final class ChatStore: ObservableObject {
             }
         } catch {
             // A silently failed commit loses the message — never keep it quiet.
-            print("p2pchat-store: commit failed: \(error.localizedDescription)")
+            print("meshage-store: commit failed: \(error.localizedDescription)")
         }
     }
 

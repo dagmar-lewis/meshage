@@ -1,7 +1,7 @@
 import Crypto
 import Foundation
 import Testing
-@testable import ChatCore
+@testable import MeshCore
 
 struct DialerTests {
     /// Connector that succeeds for endpoints whose host contains "good"
@@ -28,7 +28,7 @@ struct DialerTests {
             if successHosts.contains(endpoint.host) {
                 return MockTransport()
             }
-            throw ChatCoreError.transportClosed
+            throw MeshCoreError.transportClosed
         }
 
         private func record(_ endpoint: Endpoint) {
@@ -98,7 +98,7 @@ struct DialerTests {
         // All three attempted; one connected outcome among results.
         #expect(connector.attempts.count == 3)
         #expect(outcomes.contains { if case .connected = $0.result { return true } else { return false } })
-        #expect(outcomes.first?.result == .failed(dead, ChatCoreError.transportClosed.localizedDescription))
+        #expect(outcomes.first?.result == .failed(dead, MeshCoreError.transportClosed.localizedDescription))
     }
 
     @Test func allFailThrows() async throws {

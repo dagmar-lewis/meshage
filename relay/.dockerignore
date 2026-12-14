@@ -1,5 +1,5 @@
 # Applies when the build context is the repo root (`docker build -f relay/Dockerfile .`).
-# Only ChatCore and relay sources are needed to build the relay image.
+# Only MeshCore and relay sources are needed to build the relay image.
 **/.git
 **/.build
 **/.swiftpm

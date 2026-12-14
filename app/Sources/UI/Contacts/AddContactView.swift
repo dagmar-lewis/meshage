@@ -1,5 +1,5 @@
 import AVFoundation
-import ChatCore
+import MeshCore
 import SwiftUI
 
 /// Add a contact: scan their card QR (identity bootstrap, transport-independent
@@ -32,7 +32,7 @@ struct AddContactView: View {
                 .font(.caption)
                 .foregroundStyle(Palette.textTertiary)
 
-            TextField("p2pchat://card?d=…", text: $pasteField)
+            TextField("meshage://card?d=…", text: $pasteField)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13, design: .monospaced))
                 .padding(Theme.Space.sm)

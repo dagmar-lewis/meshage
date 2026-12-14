@@ -1,6 +1,6 @@
-# p2p-chat wire protocol — reference
+# meshage wire protocol — reference
 
-Source of truth: `ChatCore/` (canonical codec: `ChatCore/Sources/ChatCore/`) and
+Source of truth: `MeshCore/` (canonical codec: `MeshCore/Sources/MeshCore/`) and
 [PLAN.md §5](../PLAN.md) (wire format), [§2](../PLAN.md) (identity), [§3](../PLAN.md)
 (transports), [§6](../PLAN.md) (crypto), [§7](../PLAN.md) (relays). This document
 describes what is on the wire today (protocol version 1); upgrade paths are
@@ -19,10 +19,10 @@ can and cannot see. Companion documents: [threat-model.md](threat-model.md),
 - The canonical encoder uses sorted keys (`JSONEncoder(.sortedKeys)`); receivers
   must accept any key order. `nil` optional fields are **omitted**, not `null`.
 - Every envelope carries `v: 1`. Decoding rejects any other version
-  (`ChatCoreError.protocolVersionMismatch`). Breaking changes bump `v` and are
+  (`MeshCoreError.protocolVersionMismatch`). Breaking changes bump `v` and are
   announced in release notes; v1 clients and relays never negotiate.
 - Keep the codec trivially portable (JSON + base64 only — PLAN §5). A new
-  client port is small; mirror `ChatCore` byte-for-byte rather than
+  client port is small; mirror `MeshCore` byte-for-byte rather than
   re-interpreting this document where they differ.
 
 ## 2. Envelope fields
@@ -101,26 +101,26 @@ fields is `UInt32` **big-endian** length prefix + UTF-8 bytes; the body is a
 | 9 | `body` | **raw** bytes (not base64), length-prefixed |
 
 Implementations must produce byte-identical output to
-`Envelope.signingBytes()` in `ChatCore/Sources/ChatCore/Envelope.swift`.
+`Envelope.signingBytes()` in `MeshCore/Sources/MeshCore/Envelope.swift`.
 Signatures are ECDSA-P256 with DER encoding; deterministic-RFC6979-style
 re-verification is not assumed — treat each envelope's signature as verify-only.
 
 ## 6. E2E layer
 
 - **HPKE** (RFC 9180) with ciphersuite **DHKEM(P-256, HKDF-SHA256) + HKDF-SHA256 + AES-128-GCM**, base mode (no sender-auth KEM — sender authenticity comes from the envelope signature).
-- HPKE `info` = `p2pchat/<v>/<purpose>`; message bodies use purpose `message`.
+- HPKE `info` = `meshage/<v>/<purpose>`; message bodies use purpose `message`.
 - `Envelope.body` (for `msg`, `receipt`-in-`msg`, `endpoints`) carries a sealed
   `InnerPayload`: `SealedBody` = `{"ct": "<b64>", "enc": "<b64>"}`. Per
-  `ChatCore/Sources/ChatCore/SealedPayload.swift`, `Envelope.body` holds the
+  `MeshCore/Sources/MeshCore/SealedPayload.swift`, `Envelope.body` holds the
   UTF-8 bytes of `SealedBody.base64` — so on the wire the `body` field is
   base64 (JSON codec) of that base64 text. Ports must reproduce this exactly;
   `chunk` bodies (§10) are single-encoded instead.
 ### 6.1 Message session layer (hash ratchet)
 
-Message bodies in production use **pairwise sessions** (`ChatCore/PairwiseSession.swift`)
+Message bodies in production use **pairwise sessions** (`MeshCore/PairwiseSession.swift`)
 built from the raw P-256 ECDH shared secret between the two peers' agreement keys:
 
-- **Root** per direction: `HKDF-SHA256(sharedSecret, salt="p2pchat", info="session-root/<context>")`
+- **Root** per direction: `HKDF-SHA256(sharedSecret, salt="meshage", info="session-root/<context>")`
   where `<context>` is the **sender's routing ID** — so both peers derive identical,
   direction-separated chains (`my send chain == peer's recv chain for me`).
 - **Ratchet**: `chain₀ = root`; `chainₙ₊₁ = HKDF(chainₙ, info="chain")`;
@@ -133,7 +133,7 @@ built from the raw P-256 ECDH shared secret between the two peers' agreement key
 - **Endpoint updates are outside the ratchet**: sealed under the static context
   `session-root/endpoints/<sender routingID>`, at `chain₀`, never advancing — they carry no
   `seq` and must not consume message positions.
-- **Attachment blob keys**: `HKDF-SHA256(sharedSecret, salt="p2pchat", info="blob/<blobID>")`
+- **Attachment blob keys**: `HKDF-SHA256(sharedSecret, salt="meshage", info="blob/<blobID>")`
   (32 bytes, AES-256-GCM) — both peers derive the same key from the blobID announced in the
   metadata. The HPKE sealed-box path (`IdentityKeystore.seal/open`) remains the fallback
   primitive for contexts without a session (e.g. future prekeys).
@@ -179,7 +179,7 @@ already-encrypted bytes only.
 Direct links are WebSocket over TLS to a peer's listener (default TCP **47474**;
 Bonjour `_chat._tcp` in LAN mode — see [network-modes.md](network-modes.md)).
 
-1. **Dial** — the endpoint dialer tries the last-good endpoint first (short timeout), then races the remaining candidates; the first live transport wins (`DialerPlan` in `ChatCore/Sources/ChatCore/Dialer.swift`).
+1. **Dial** — the endpoint dialer tries the last-good endpoint first (short timeout), then races the remaining candidates; the first live transport wins (`DialerPlan` in `MeshCore/Sources/MeshCore/Dialer.swift`).
 2. **TLS with SPKI pinning** — the peer presents a self-signed certificate whose key **is** its identity signing key. The connector computes SHA-256 over the leaf cert's SPKI DER and requires equality with the contact's fingerprint from the contact card. Pinning is hostname-**independent** (IPs and 100.x addresses dial fine); there is no WebPKI check to fail. The tunnel was never the security boundary — identity is the pinned cert key (PLAN §1/§2).
 3. **Hello challenge over the direct socket** — same shape as the relay handshake: the listening side sends a nonce `hello`; the dialer answers with a signed `hello` (`sender` + echoed nonce + `sig`). The listener then verifies the signature **and** that the sender bundle's fingerprint equals the expected contact's pin. Unknown fingerprints are rejected.
 4. **Conversation** — all eight envelope types may flow; `ack` / `receipt` / `typing` are direct-only (§3). Where a mesh tunnel exists, direct traffic additionally rides the tunnel's WireGuard encryption; on bare LAN, pinned TLS + E2E is the security. Same code path either way.
@@ -265,7 +265,7 @@ identity.
 }
 ```
 
-QR payload: `p2pchat://card?d=<base64url(json)>` — base64url of the card JSON,
+QR payload: `meshage://card?d=<base64url(json)>` — base64url of the card JSON,
 padding stripped (`+`→`-`, `/`→`_`). The scanner (`CardCodec.parse`) also
 accepts a bare base64url/base64/JSON payload and `http(s)` short-link URLs
 (fetched and parsed). Whichever way the card arrives, the recipient pins the

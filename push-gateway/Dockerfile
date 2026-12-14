@@ -1,7 +1,7 @@
 # Push gateway image (PLAN §8): content-free APNs pings so killed iOS apps
 # wake and pull from their relay.
 #
-# BUILD CONTEXT IS THE REPO ROOT — the image needs ../ChatCore copied in, so
+# BUILD CONTEXT IS THE REPO ROOT — the image needs ../MeshCore copied in, so
 # build from the repository root, not from push-gateway/:
 #
 #   docker build -f push-gateway/Dockerfile .    (from repo root)
@@ -10,7 +10,7 @@
 FROM swift:6.4-noble AS build
 
 WORKDIR /build
-COPY ChatCore /build/ChatCore
+COPY MeshCore /build/MeshCore
 COPY push-gateway /build/push-gateway
 WORKDIR /build/push-gateway
 # Static stdlib keeps the runtime image self-contained.
@@ -29,6 +29,6 @@ VOLUME /data
 EXPOSE 8081
 
 # APNS_KEY_PATH must point at a mounted .p8 file, e.g.:
-#   -v /srv/p2pchat/AuthKey_ABCDEFGHIJ.p8:/keys/apns.p8
+#   -v /srv/meshage/AuthKey_ABCDEFGHIJ.p8:/keys/apns.p8
 #   -e APNS_KEY_PATH=/keys/apns.p8 -e APNS_KEY_ID=ABCDEFGHIJ -e APNS_TEAM_ID=...
 ENTRYPOINT ["push-gateway"]

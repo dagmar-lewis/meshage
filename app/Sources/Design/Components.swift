@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import SwiftUI
 
 /// Per-contact reachability surfaced in UI (PLAN §4).

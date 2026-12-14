@@ -1,7 +1,7 @@
 import Foundation
 
-/// Errors thrown across ChatCore.
-public enum ChatCoreError: Error, Sendable, Equatable {
+/// Errors thrown across MeshCore.
+public enum MeshCoreError: Error, Sendable, Equatable {
     case protocolVersionMismatch(got: Int, want: Int)
     case alreadySigned
     case missingSignature
@@ -14,7 +14,7 @@ public enum ChatCoreError: Error, Sendable, Equatable {
     case transportClosed
 }
 
-extension ChatCoreError: LocalizedError {
+extension MeshCoreError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case let .protocolVersionMismatch(got, want):

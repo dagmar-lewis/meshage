@@ -11,7 +11,7 @@ public enum BlobCrypto {
     public static func key(sharedSecret: Data, blobID: String) -> SymmetricKey {
         HKDF<SHA256>.deriveKey(
             inputKeyMaterial: SymmetricKey(data: sharedSecret),
-            salt: Data("p2pchat".utf8),
+            salt: Data("meshage".utf8),
             info: Data("blob/\(blobID)".utf8),
             outputByteCount: 32
         )
@@ -29,7 +29,7 @@ public enum BlobCrypto {
     /// Decrypt a body produced by `encrypt`.
     public static func decrypt(_ body: Data, key: SymmetricKey) throws -> Data {
         guard body.count > 28 else {
-            throw ChatCoreError.cryptoFailure("blob body too short")
+            throw MeshCoreError.cryptoFailure("blob body too short")
         }
         let nonce = body.prefix(12)
         let rest = body.dropFirst(12)
@@ -44,7 +44,7 @@ public extension AgreementKeySource {
     /// Per-blob key for this peer pair (senders and receivers agree on blobID).
     func blobKey(with peer: IdentityPublicBundle, blobID: String) throws -> SymmetricKey {
         guard let peerKey = peer.agreementKey else {
-            throw ChatCoreError.cryptoFailure("peer agreement key malformed")
+            throw MeshCoreError.cryptoFailure("peer agreement key malformed")
         }
         let secret = try sharedSecretBytes(with: peerKey)
         return BlobCrypto.key(sharedSecret: secret, blobID: blobID)

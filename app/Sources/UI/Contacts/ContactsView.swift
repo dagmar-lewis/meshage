@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import SwiftUI
 
 struct ContactsView: View {

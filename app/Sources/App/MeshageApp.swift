@@ -67,7 +67,7 @@ final class AppEnvironment: ObservableObject {
 }
 
 @main
-struct P2PChatApp: App {
+struct MeshageApp: App {
     @StateObject private var app = AppEnvironment()
     @Environment(\.scenePhase) private var scenePhase
 

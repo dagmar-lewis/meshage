@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import SwiftUI
 
 /// My contact card: the QR anyone scans to add me (PLAN §2). The QR encodes

@@ -208,7 +208,7 @@ enum CertificateBuilder {
         // Remove stale cert of the same label, then add fresh.
         let certQuery: [String: Any] = [
             kSecClass as String: kSecClassCertificate,
-            kSecAttrLabel as String: "p2pchat-identity-cert",
+            kSecAttrLabel as String: "meshage-identity-cert",
         ]
         SecItemDelete(certQuery as CFDictionary)
         var addQuery = certQuery
@@ -233,12 +233,12 @@ enum CertificateBuilder {
         let p12 = try PKCS12Builder.build(certDER: certDER, privateKey: privateKey)
         var importResult: CFArray?
         let importStatus = SecPKCS12Import(p12 as CFData, [
-            kSecImportExportPassphrase as String: "p2pchat",
+            kSecImportExportPassphrase as String: "meshage",
         ] as CFDictionary, &importResult)
         guard importStatus == errSecSuccess,
               let items = importResult as? [[String: Any]],
               let identity = items.first?[kSecImportItemIdentity as String] as! SecIdentity? else {
-            print("p2pchat-cert: PKCS#12 import failed (status \(importStatus)) — no SecIdentity available")
+            print("meshage-cert: PKCS#12 import failed (status \(importStatus)) — no SecIdentity available")
             throw CertError.identityLinkFailed(importStatus)
         }
         return identity

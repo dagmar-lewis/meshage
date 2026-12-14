@@ -1,7 +1,7 @@
 import Crypto
 import Foundation
 import Testing
-@testable import ChatCore
+@testable import MeshCore
 
 struct PairwiseSessionTests {
     /// Build two keystores from explicit agreement keys so ECDH on both sides

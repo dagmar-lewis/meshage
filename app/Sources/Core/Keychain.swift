@@ -10,7 +10,7 @@ enum Keychain {
     private static func baseQuery(account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "app.p2pchat.identity",
+            kSecAttrService as String: "app.meshage.identity",
             kSecAttrAccount as String: account,
         ]
     }

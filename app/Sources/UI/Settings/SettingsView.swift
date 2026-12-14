@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import SwiftUI
 
 /// Settings: identity, relay, reachability, blocked users, about.
@@ -60,7 +60,7 @@ struct SettingsView: View {
                 Section("About") {
                     LabeledRow(label: "Keys", value: identity.usesSecureEnclave ? "Secure Enclave" : "Software keys")
                     LabeledRow(label: "Version", value: "0.1.0")
-                    LabeledRow(label: "Protocol", value: "p2pchat v1")
+                    LabeledRow(label: "Protocol", value: "meshage v1")
                 }
             }
             .background(Palette.background)

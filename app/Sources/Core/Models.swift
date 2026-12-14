@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import Foundation
 import GRDB
 

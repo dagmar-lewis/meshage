@@ -17,7 +17,7 @@ struct GatewayConfig: Sendable {
     /// `APNS_TEAM_ID` — 10-char team identifier.
     var apnsTeamID: String?
     /// `APNS_TOPIC` — app bundle id the pushes are sent to.
-    var apnsTopic: String = "app.p2pchat"
+    var apnsTopic: String = "app.meshage"
     /// `APNS_ENVIRONMENT` — `sandbox` (api.development.push.apple.com) or
     /// `production` (api.push.apple.com).
     var apnsEnvironment: String = "sandbox"

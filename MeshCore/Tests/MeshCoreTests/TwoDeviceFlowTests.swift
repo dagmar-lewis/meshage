@@ -1,7 +1,7 @@
 import Crypto
 import Foundation
 import Testing
-@testable import ChatCore
+@testable import MeshCore
 
 /// End-to-end protocol integration: two software "devices" running the exact
 /// pipeline the app runs — card exchange → contact → sealed, signed envelope →
@@ -43,7 +43,7 @@ struct TwoDeviceFlowTests {
         func adopt(_ card: ContactCard) throws -> IdentityPublicBundle {
             let parsed = try CardCodec.parse(try CardCodec.qrPayload(for: card))
             guard case let .card(peerCard) = parsed, let peer = peerCard.identity else {
-                throw ChatCoreError.cardDecodeFailure("card round trip failed")
+                throw MeshCoreError.cardDecodeFailure("card round trip failed")
             }
             return peer
         }
@@ -79,7 +79,7 @@ struct TwoDeviceFlowTests {
         /// MessageService.handleIncoming).
         func receive(_ envelope: Envelope) throws -> InnerPayload? {
             guard envelope.verifySignature(), let sender = envelope.senderBundle else {
-                throw ChatCoreError.missingSignature
+                throw MeshCoreError.missingSignature
             }
             let senderID = sender.fingerprint!.hexString
             lock.lock(); defer { lock.unlock() }

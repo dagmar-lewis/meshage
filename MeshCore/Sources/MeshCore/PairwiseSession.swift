@@ -4,7 +4,7 @@ import Foundation
 /// Source of a raw ECDH shared secret for `PairwiseSession`.
 ///
 /// The app implements this with the Secure Enclave agreement key
-/// (`SecureEnclave.P256.KeyAgreement.PrivateKey` → `SharedSecret`); ChatCore's
+/// (`SecureEnclave.P256.KeyAgreement.PrivateKey` → `SharedSecret`); MeshCore's
 /// software keystore implements it with plain swift-crypto. Keeping the protocol
 /// at the *shared-secret* level means the ratchet and message codec stay
 /// portable while the enclave key never leaves secure hardware (PLAN §2, §6).
@@ -18,7 +18,7 @@ public extension AgreementKeySource {
     /// label (sender routing ID) — see PairwiseSession.
     func makeSession(with peer: IdentityPublicBundle, context: String) throws -> PairwiseSession {
         guard let peerKey = peer.agreementKey else {
-            throw ChatCoreError.cryptoFailure("peer agreement key malformed")
+            throw MeshCoreError.cryptoFailure("peer agreement key malformed")
         }
         let secret = try sharedSecretBytes(with: peerKey)
         return PairwiseSession(sharedSecret: secret, context: context)
@@ -58,7 +58,7 @@ public final class PairwiseSession: Sendable {
     public init(sharedSecret: Data, context: String) {
         self.rootKey = Data(HKDF<SHA256>.deriveKey(
             inputKeyMaterial: SymmetricKey(data: sharedSecret),
-            salt: Data("p2pchat".utf8),
+            salt: Data("meshage".utf8),
             info: Data("session-root/\(context)".utf8),
             outputByteCount: 32
         ).withUnsafeBytes { Data($0) })
@@ -107,7 +107,7 @@ public final class PairwiseSession: Sendable {
     /// Decrypt a wire body produced by `encrypt` with the chain key at that message's position.
     public func decrypt(_ body: Data, chainKey: Data) throws -> Data {
         guard body.count > 28 else { // 12 nonce + 16 tag minimum
-            throw ChatCoreError.cryptoFailure("session body too short")
+            throw MeshCoreError.cryptoFailure("session body too short")
         }
         let nonce = body.prefix(12)
         let rest = body.dropFirst(12)

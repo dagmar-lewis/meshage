@@ -1,9 +1,9 @@
-# p2p-chat relay — the ONE Docker image (PLAN §7)
+# meshage relay — the ONE Docker image (PLAN §7)
 
-Vapor 4 relay for the p2p-chat P2P messenger. Store-and-forward inboxes,
+Vapor 4 relay for the meshage P2P messenger. Store-and-forward inboxes,
 attachment blob store (TTL), signed registration, quota + rate-limit abuse
 controls, and a fire-and-forget hook to the push gateway. Speaks the shared
-ChatCore envelope protocol (PLAN §5); sees only ciphertext, recipient
+MeshCore envelope protocol (PLAN §5); sees only ciphertext, recipient
 fingerprints, sizes and timestamps — never plaintext.
 
 ## HTTP + WebSocket API
@@ -19,7 +19,7 @@ fingerprints, sizes and timestamps — never plaintext.
 Blob IDs must be canonical lowercase UUIDs — anything else (`..`, `/`,
 uppercase, braces) is rejected before any filesystem access.
 
-### WebSocket protocol (relay-internal, one ChatCore JSON envelope per frame)
+### WebSocket protocol (relay-internal, one MeshCore JSON envelope per frame)
 
 1. Server sends `Envelope(type: .hello, body: <32 random bytes as hex>)`.
 2. Client replies `Envelope(type: .hello, sender: <bundle b64>, body: <challenge body echoed>, sig: <DER>)`
@@ -77,7 +77,7 @@ RELAY_DATA_DIR=$(mktemp -d) RELAY_PORT=8080 swift run Relay
 
 ## Docker
 
-The build context must be the repo root (the image copies in `../ChatCore`):
+The build context must be the repo root (the image copies in `../MeshCore`):
 
 ```sh
 docker build -f relay/Dockerfile .

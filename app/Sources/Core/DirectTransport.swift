@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import CryptoKit
 import Foundation
 import Network
@@ -9,7 +9,7 @@ import Security
 /// `PeerTransport` over URLSessionWebSocketTask (ordered envelopes, JSON text frames).
 final class WebSocketTransport: PeerTransport {
     private let task: URLSessionWebSocketTask
-    private let queue = DispatchQueue(label: "app.p2pchat.ws")
+    private let queue = DispatchQueue(label: "app.meshage.ws")
 
     init(task: URLSessionWebSocketTask) {
         self.task = task
@@ -40,12 +40,12 @@ final class WebSocketTransport: PeerTransport {
         }
         switch message {
         case let .string(text):
-            guard let data = text.data(using: .utf8) else { throw ChatCoreError.transportClosed }
+            guard let data = text.data(using: .utf8) else { throw MeshCoreError.transportClosed }
             return try Envelope.decode(data)
         case let .data(data):
             return try Envelope.decode(data)
         @unknown default:
-            throw ChatCoreError.transportClosed
+            throw MeshCoreError.transportClosed
         }
     }
 
@@ -121,7 +121,7 @@ struct WSDialer: EndpointConnector {
         components.port = endpoint.port
         components.path = "/ws"
         guard let url = components.url else {
-            throw ChatCoreError.invalidEndpoint(endpoint.displayString)
+            throw MeshCoreError.invalidEndpoint(endpoint.displayString)
         }
 
         let delegate = PinningSessionDelegate(pinnedFingerprint: pinnedFingerprint)
@@ -131,7 +131,7 @@ struct WSDialer: EndpointConnector {
 
         // Liveness probe: a full ping/pong round trip proves TLS+WS came up
         // WITHOUT consuming any application frames (handshake protocol intact).
-        try await ChatCore.withTimeout(.seconds(5)) {
+        try await MeshCore.withTimeout(.seconds(5)) {
             try await transport.ping()
         }
         return transport
@@ -171,15 +171,15 @@ final class PeerSession: NSObject {
         guard reply.type == .hello,
               let replyBody = reply.body,
               let replyText = String(data: replyBody, encoding: .utf8) else {
-            throw ChatCoreError.invalidEnvelope("expected hello reply")
+            throw MeshCoreError.invalidEnvelope("expected hello reply")
         }
         let parts = replyText.split(separator: "|")
         guard parts.count == 2, parts[0] == nonceA else {
-            throw ChatCoreError.invalidEnvelope("challenge mismatch")
+            throw MeshCoreError.invalidEnvelope("challenge mismatch")
         }
         let nonceB = String(parts[1])
         guard reply.verifySignature(), let peerBundle = reply.senderBundle else {
-            throw ChatCoreError.missingSignature
+            throw MeshCoreError.missingSignature
         }
         try Self.verify(expectedFingerprint, peer: peerBundle)
 
@@ -199,7 +199,7 @@ final class PeerSession: NSObject {
         let open = try await Self.receiveEnvelope(transport, expecting: "hello challenge")
         guard open.type == .hello, let openBody = open.body,
               let nonceA = String(data: openBody, encoding: .utf8) else {
-            throw ChatCoreError.invalidEnvelope("expected hello challenge")
+            throw MeshCoreError.invalidEnvelope("expected hello challenge")
         }
         let nonceB = Self.randomHex()
         var reply = Envelope(
@@ -215,7 +215,7 @@ final class PeerSession: NSObject {
               proof.body == Data(nonceB.utf8),
               proof.verifySignature(),
               let peerBundle = proof.senderBundle else {
-            throw ChatCoreError.missingSignature
+            throw MeshCoreError.missingSignature
         }
         try Self.verify(expectedFingerprint, peer: peerBundle)
         return peerBundle
@@ -229,20 +229,20 @@ final class PeerSession: NSObject {
                 return try await transport.receive()
             } catch is DecodingError {
                 continue
-            } catch let error as ChatCoreError {
+            } catch let error as MeshCoreError {
                 if case .invalidEnvelope = error { continue }
                 throw error
             }
         }
-        throw ChatCoreError.invalidEnvelope("expected \(expecting): too many undecodable frames")
+        throw MeshCoreError.invalidEnvelope("expected \(expecting): too many undecodable frames")
     }
 
     static func verify(_ expected: Data?, peer: IdentityPublicBundle) throws {
         guard let peerFp = peer.fingerprint else {
-            throw ChatCoreError.invalidEnvelope("peer identity malformed")
+            throw MeshCoreError.invalidEnvelope("peer identity malformed")
         }
         if let expected, expected != peerFp {
-            throw ChatCoreError.invalidEnvelope("identity does not match pinned fingerprint")
+            throw MeshCoreError.invalidEnvelope("identity does not match pinned fingerprint")
         }
     }
 
@@ -260,7 +260,7 @@ final class DirectListener {
     /// Called when a peer completes handshake on an inbound connection.
     let onSession: @MainActor (String, any PeerTransport) -> Void
 
-    private let queue = DispatchQueue(label: "app.p2pchat.listener")
+    private let queue = DispatchQueue(label: "app.meshage.listener")
 
     init(
         myBundle: @escaping @MainActor () -> IdentityPublicBundle,
@@ -281,7 +281,7 @@ final class DirectListener {
         } else {
             // Every direct handshake will fail with NO_CERTIFICATE_SET — never
             // start silently broken.
-            print("p2pchat-listener: starting WITHOUT a TLS identity; direct dials to this listener will fail")
+            print("meshage-listener: starting WITHOUT a TLS identity; direct dials to this listener will fail")
         }
 
         let params = NWParameters(tls: tlsOptions)
@@ -344,10 +344,10 @@ final class DirectListener {
             do {
                 let bundle = try await peer.handshakeListener(myBundle: myBundle, keystore: ks)
                 guard let fp = bundle.fingerprint else { return }
-                print("p2pchat-listen: handshake ok from \(fp.hexString.prefix(16))")
+                print("meshage-listen: handshake ok from \(fp.hexString.prefix(16))")
                 self.onSession(fp.hexString, session)
             } catch {
-                print("p2pchat-listen: handshake failed: \(error)")
+                print("meshage-listen: handshake failed: \(error)")
                 connection.cancel()
             }
         }
@@ -382,15 +382,15 @@ final class NWWebSocketTransport: PeerTransport {
                     return
                 }
                 guard let data, let context else {
-                    continuation.resume(throwing: ChatCoreError.transportClosed)
+                    continuation.resume(throwing: MeshCoreError.transportClosed)
                     return
                 }
                 do {
                     continuation.resume(returning: try Envelope.decode(data))
                 } catch {
                     // Debug instrumentation: show non-envelope frames verbatim.
-                    print("p2pchat-listen: skipping non-envelope frame (\(data.count) bytes)")
-                    continuation.resume(throwing: ChatCoreError.invalidEnvelope("undecodable frame"))
+                    print("meshage-listen: skipping non-envelope frame (\(data.count) bytes)")
+                    continuation.resume(throwing: MeshCoreError.invalidEnvelope("undecodable frame"))
                 }
             }
         }

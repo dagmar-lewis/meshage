@@ -1,4 +1,4 @@
-# p2p-chat self-hosting stack: relay + push gateway + Caddy TLS termination.
+# meshage self-hosting stack: relay + push gateway + Caddy TLS termination.
 #
 # Run from the REPOSITORY ROOT (recommended, so the build context is unambiguous):
 #
@@ -12,14 +12,14 @@
 # Build contexts point at the repo root because both images build with
 # repo-root context: `docker build -f relay/Dockerfile .`
 
-name: p2pchat
+name: meshage
 
 services:
   relay:
     build:
       context: ..
       dockerfile: relay/Dockerfile
-    image: p2pchat-relay:local
+    image: meshage-relay:local
     restart: unless-stopped
     ports:
       # Host port 8080 is exposed for debugging only. Normal traffic enters
@@ -42,7 +42,7 @@ services:
     build:
       context: ..
       dockerfile: push-gateway/Dockerfile
-    image: p2pchat-push-gateway:local
+    image: meshage-push-gateway:local
     restart: unless-stopped
     # No `ports:` — the gateway is reachable only inside the compose network,
     # as http://push-gateway:8081. Do not expose it publicly; the relay calls

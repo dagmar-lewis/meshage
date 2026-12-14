@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import Foundation
 
 /// Abuse-control record (PLAN §7/§12): signed registration by identity key,

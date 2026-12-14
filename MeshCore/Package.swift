@@ -2,13 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "ChatCore",
+    name: "MeshCore",
     platforms: [
         .iOS(.v17),
         .macOS(.v14),
     ],
     products: [
-        .library(name: "ChatCore", targets: ["ChatCore"]),
+        .library(name: "MeshCore", targets: ["MeshCore"]),
     ],
     dependencies: [
         // Pure-Swift crypto (P-256, HPKE, AES-GCM, HKDF, SHA-2) — works on
@@ -16,7 +16,7 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-crypto.git", "3.5.0"..<"4.0.0"),
     ],
     targets: [
-        .target(name: "ChatCore", dependencies: [.product(name: "Crypto", package: "swift-crypto")]),
-        .testTarget(name: "ChatCoreTests", dependencies: ["ChatCore"]),
+        .target(name: "MeshCore", dependencies: [.product(name: "Crypto", package: "swift-crypto")]),
+        .testTarget(name: "MeshCoreTests", dependencies: ["MeshCore"]),
     ]
 )

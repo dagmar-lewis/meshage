@@ -1,7 +1,7 @@
 import Crypto
 import Foundation
 import Testing
-@testable import ChatCore
+@testable import MeshCore
 
 struct CryptoTests {
     @Test func sealedBoxRoundTrip() throws {

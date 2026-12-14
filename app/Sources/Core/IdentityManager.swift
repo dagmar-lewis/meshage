@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import CryptoKit
 import Foundation
 import Security
@@ -70,7 +70,7 @@ final class IdentityManager: ObservableObject {
             usesSE = false
         }
         guard let sk = signingKey, let ag = agreement else {
-            throw ChatCoreError.cryptoFailure("identity generation failed")
+            throw MeshCoreError.cryptoFailure("identity generation failed")
         }
 
         keystore = SecKeyKeystore(signingKey: sk, publicBundle: try KeyMaterial.publicBundle(signingKey: sk, agreementKey: ag.publicKey))
@@ -92,7 +92,7 @@ final class IdentityManager: ObservableObject {
             let fingerprintPrefix = displayFingerprint.replacingOccurrences(of: " ", with: "")
             let certDER = try CertificateBuilder.selfSignedCert(
                 privateKey: key,
-                commonName: "p2pchat-\(String(fingerprintPrefix.prefix(8)))"
+                commonName: "meshage-\(String(fingerprintPrefix.prefix(8)))"
             )
             let identity = try CertificateBuilder.makeIdentity(
                 certDER: certDER,
@@ -103,7 +103,7 @@ final class IdentityManager: ObservableObject {
         } catch {
             // A nil identity means the direct listener starts without TLS
             // credentials (every handshake fails) — never keep that silent.
-            print("p2pchat-cert: TLS identity unavailable (\(error)) — direct listener will have no certificate")
+            print("meshage-cert: TLS identity unavailable (\(error)) — direct listener will have no certificate")
             return nil
         }
     }
@@ -165,7 +165,7 @@ final class IdentityManager: ObservableObject {
         // Inspect accessible attributes of the loaded key.
         let query: [String: Any] = [
             kSecClass as String: kSecClassKey,
-            kSecAttrApplicationTag as String: "app.p2pchat.key.signing",
+            kSecAttrApplicationTag as String: "app.meshage.key.signing",
             kSecReturnAttributes as String: true,
         ]
         var result: AnyObject?

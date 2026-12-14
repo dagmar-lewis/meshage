@@ -107,11 +107,11 @@ public final class BlobAssembler: @unchecked Sendable {
     /// Add a chunk; throws on duplicate/unknown index.
     public func add(_ chunk: BlobChunk) throws {
         guard chunk.blobID == blobID, chunk.index >= 0, chunk.index < totalChunks else {
-            throw ChatCoreError.invalidEnvelope("chunk out of range")
+            throw MeshCoreError.invalidEnvelope("chunk out of range")
         }
         lock.lock(); defer { lock.unlock() }
         guard chunks[chunk.index] == nil else {
-            throw ChatCoreError.invalidEnvelope("duplicate chunk \(chunk.index)")
+            throw MeshCoreError.invalidEnvelope("duplicate chunk \(chunk.index)")
         }
         chunks[chunk.index] = chunk.data
     }
@@ -121,19 +121,19 @@ public final class BlobAssembler: @unchecked Sendable {
     public func assemble(expectedSHA256: String? = nil) throws -> Data {
         lock.lock(); defer { lock.unlock() }
         guard chunks.count == totalChunks else {
-            throw ChatCoreError.chunkAssemblyIncomplete(got: chunks.count, want: totalChunks)
+            throw MeshCoreError.chunkAssemblyIncomplete(got: chunks.count, want: totalChunks)
         }
         var out = Data(capacity: totalChunks * ChatProtocol.chunkSize)
         for i in 0..<totalChunks {
             guard let part = chunks[i] else {
-                throw ChatCoreError.chunkAssemblyIncomplete(got: chunks.count, want: totalChunks)
+                throw MeshCoreError.chunkAssemblyIncomplete(got: chunks.count, want: totalChunks)
             }
             out.append(part)
         }
         if let expectedSHA256 {
             let hex = Data(Crypto.SHA256.hash(data: out)).hexString
             guard hex == expectedSHA256.lowercased() else {
-                throw ChatCoreError.cryptoFailure("assembled blob hash mismatch")
+                throw MeshCoreError.cryptoFailure("assembled blob hash mismatch")
             }
         }
         return out

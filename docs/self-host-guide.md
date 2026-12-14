@@ -1,4 +1,4 @@
-# p2p-chat self-host guide
+# meshage self-host guide
 
 The guide a non-author must be able to complete — this is the M5 exit
 criterion (PLAN §7/§10). Everything here has been written against the configs
@@ -48,7 +48,7 @@ Pick **one** exposure mode:
 
 4. **Get the code** and configure:
    ```sh
-   git clone <this-repo> && cd p2p-chat
+   git clone <this-repo> && cd meshage
    cp deploy/.env.example deploy/.env
    ```
    Edit `deploy/.env`:
@@ -101,7 +101,7 @@ via Tailscale Funnel (free; full WebSocket support — PLAN §7).
 
 3. Run the shipped script (it is idempotent — safe to re-run):
    ```sh
-   cd p2p-chat
+   cd meshage
    docker compose -f deploy/docker-compose.yml up -d --build   # relay + gateway, no Caddy needed
    deploy/funnel-setup.sh 8080
    ```
@@ -167,7 +167,7 @@ require a small gateway operated by you — the Matrix/Sygnal pattern (PLAN §8)
    |---|---|
    | `APNS_KEY_ID` | from the portal |
    | `APNS_TEAM_ID` | your team ID |
-   | `APNS_TOPIC` | `app.p2pchat` (the app's bundle ID — change only if the bundle ID changes) |
+   | `APNS_TOPIC` | `app.meshage` (the app's bundle ID — change only if the bundle ID changes) |
    | `APNS_ENVIRONMENT` | `sandbox` for Xcode/debug builds; `production` for TestFlight/App Store |
    | `APNS_KEY_PATH` | leave as `/apns/AuthKey.p8` (set by compose) |
 
@@ -198,17 +198,17 @@ Matrix homeservers without Sygnal (PLAN §8). To skip: leave the APNs block in
 
 ## Backup and restore
 
-State lives in named volumes (`p2pchat_relay-data`, `p2pchat_push-data`,
-`p2pchat_caddy_data`) — rationale and per-volume guidance in
+State lives in named volumes (`meshage_relay-data`, `meshage_push-data`,
+`meshage_caddy_data`) — rationale and per-volume guidance in
 [deploy/README.md](../deploy/README.md#data-and-backup). One-shot backup:
 
 ```sh
 docker run --rm \
-  -v p2pchat_relay-data:/backup/relay:ro \
-  -v p2pchat_push-data:/backup/push:ro \
-  -v p2pchat_caddy_data:/backup/caddy:ro \
+  -v meshage_relay-data:/backup/relay:ro \
+  -v meshage_push-data:/backup/push:ro \
+  -v meshage_caddy_data:/backup/caddy:ro \
   -v "$PWD":/out \
-  alpine tar czf /out/p2pchat-volumes.tar.gz /backup
+  alpine tar czf /out/meshage-volumes.tar.gz /backup
 ```
 
 Restore: stop the stack, recreate empty volumes with the same names, untar

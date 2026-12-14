@@ -18,7 +18,7 @@ struct OnboardingView: View {
                     .font(.system(size: 44, weight: .light))
                     .foregroundStyle(Palette.accent)
                     .padding(.bottom, Theme.Space.sm)
-                Text("P2P Chat")
+                Text("Meshage")
                     .font(.largeTitle.weight(.bold))
                 Text("Encrypted messages straight between devices.\nNo accounts, no phone numbers, no servers reading along.")
                     .font(.subheadline)

@@ -1,4 +1,4 @@
-# deploy/ — self-hosting configs for p2p-chat
+# deploy/ — self-hosting configs for meshage
 
 Everything an operator needs to run the relay (and optionally the push
 gateway): one Docker image serves as both the default relay and your own
@@ -35,7 +35,7 @@ state stays in this folder regardless of your cwd. Run Compose from the
 **repository root** so the build context `..` is unambiguous:
 
 ```sh
-git clone <this-repo> && cd p2p-chat
+git clone <this-repo> && cd meshage
 
 # 1. Configure
 cp deploy/.env.example deploy/.env
@@ -65,7 +65,7 @@ automatically; it requires one Apple Developer artifact:
 
 1. In the [Apple Developer portal](https://developer.apple.com/account/resources/identifiers/list) create an **APNs Auth Key (.p8)** and note its **Key ID** and your **Team ID**.
 2. Put the key at `deploy/apns/AuthKey.p8` — the mount **fails confusingly if the file is missing** (Docker creates a directory instead), so create it before `docker compose up`.
-3. Fill the `APNS_*` values in `deploy/.env` (`APNS_TOPIC` defaults to `app.p2pchat`; `APNS_ENVIRONMENT` is `sandbox` for Xcode builds, `production` for TestFlight/App Store).
+3. Fill the `APNS_*` values in `deploy/.env` (`APNS_TOPIC` defaults to `app.meshage`; `APNS_ENVIRONMENT` is `sandbox` for Xcode builds, `production` for TestFlight/App Store).
 
 Skipping push is fine and documented: users get messages when they open the
 app — the same tradeoff as Matrix homeservers without Sygnal (PLAN §8). If
@@ -73,14 +73,14 @@ you skip it, comment out the `AuthKey.p8` mount in `docker-compose.yml`.
 
 ## Data and backup
 
-State lives in three named volumes (project name is pinned to `p2pchat` in
+State lives in three named volumes (project name is pinned to `meshage` in
 the compose file):
 
 | Volume | Contents | Back up? |
 |---|---|---|
-| `p2pchat_relay-data` | inboxes + attachment blobs, TTL-cleared (7 days default) | optional — content is undecryptable ciphertext without recipients' keys |
-| `p2pchat_push-data` | device-token registrations (fingerprint → APNs token) | recommended |
-| `p2pchat_caddy_data` | Let's Encrypt certs + ACME account | optional — Caddy re-issues automatically |
+| `meshage_relay-data` | inboxes + attachment blobs, TTL-cleared (7 days default) | optional — content is undecryptable ciphertext without recipients' keys |
+| `meshage_push-data` | device-token registrations (fingerprint → APNs token) | recommended |
+| `meshage_caddy_data` | Let's Encrypt certs + ACME account | optional — Caddy re-issues automatically |
 
 Inboxes and blobs are recoverable in the loose sense that the *server* can't
 read them — a lost relay volume means messages queued while peers were
@@ -91,15 +91,15 @@ Backup everything in one shot:
 
 ```sh
 docker run --rm \
-  -v p2pchat_relay-data:/backup/relay:ro \
-  -v p2pchat_push-data:/backup/push:ro \
-  -v p2pchat_caddy_data:/backup/caddy:ro \
+  -v meshage_relay-data:/backup/relay:ro \
+  -v meshage_push-data:/backup/push:ro \
+  -v meshage_caddy_data:/backup/caddy:ro \
   -v "$PWD":/out \
-  alpine tar czf /out/p2pchat-volumes.tar.gz /backup
+  alpine tar czf /out/meshage-volumes.tar.gz /backup
 ```
 
 Restore by untarring into fresh volumes with the same names before
-`docker compose up`. Verify the names first: `docker volume ls | grep p2pchat`.
+`docker compose up`. Verify the names first: `docker volume ls | grep meshage`.
 
 ## Upgrades
 

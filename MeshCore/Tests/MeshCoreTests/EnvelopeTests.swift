@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import ChatCore
+@testable import MeshCore
 
 struct EnvelopeTests {
     @Test func roundTripJSON() throws {
@@ -40,7 +40,7 @@ struct EnvelopeTests {
         var env = Envelope(type: .msg)
         env.v = 99
         let wire = try env.encoded()
-        #expect(throws: ChatCoreError.protocolVersionMismatch(got: 99, want: 1)) {
+        #expect(throws: MeshCoreError.protocolVersionMismatch(got: 99, want: 1)) {
             _ = try Envelope.decode(wire)
         }
     }
@@ -64,7 +64,7 @@ struct EnvelopeTests {
     @Test func doubleSignRejected() throws {
         let sender = TestFactory.keystore()
         var env = try TestFactory.envelope(from: sender, to: TestFactory.keystore().publicBundle)
-        #expect(throws: ChatCoreError.alreadySigned) {
+        #expect(throws: MeshCoreError.alreadySigned) {
             try env.sign(with: sender)
         }
     }

@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import Crypto
 import Foundation
 import Testing

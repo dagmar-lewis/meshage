@@ -1,4 +1,4 @@
-# p2p-chat push gateway (PLAN §8)
+# meshage push gateway (PLAN §8)
 
 Vapor 4 gateway that turns relay "new message" hooks into content-free APNs
 pushes. This is the one accepted centralization in the design: iOS shows no
@@ -33,7 +33,7 @@ No custom data fields — the push is a knock, not a message (PLAN §8:
 | `APNS_KEY_PATH` | unset | Path to the .p8 (PEM) APNs auth key |
 | `APNS_KEY_ID` | unset | 10-char key id from the developer portal |
 | `APNS_TEAM_ID` | unset | 10-char team id |
-| `APNS_TOPIC` | `app.p2pchat` | App bundle id the pushes are sent to |
+| `APNS_TOPIC` | `app.meshage` | App bundle id the pushes are sent to |
 | `APNS_ENVIRONMENT` | `sandbox` | `sandbox` (api.development.push.apple.com) or `production` |
 | `GATEWAY_SHARED_SECRET` | unset | When set, /register and /push require the matching `X-Shared-Secret` header |
 
@@ -51,12 +51,12 @@ GATEWAY_DATA_DIR=$(mktemp -d) GATEWAY_PORT=8081 swift run PushGateway
 
 ## Docker
 
-The build context must be the repo root (the image copies in `../ChatCore`):
+The build context must be the repo root (the image copies in `../MeshCore`):
 
 ```sh
 docker build -f push-gateway/Dockerfile .
 docker run -p 8081:8081 -v gateway-data:/data \
-  -v /srv/p2pchat/AuthKey_ABCDEFGHIJ.p8:/keys/apns.p8 \
+  -v /srv/meshage/AuthKey_ABCDEFGHIJ.p8:/keys/apns.p8 \
   -e APNS_KEY_PATH=/keys/apns.p8 \
   -e APNS_KEY_ID=ABCDEFGHIJ \
   -e APNS_TEAM_ID=XXXXXXXXXX \

@@ -104,7 +104,7 @@ public struct Envelope: Codable, Sendable, Equatable, Hashable {
     public static func decode(_ data: Data) throws -> Envelope {
         let decoded = try JSONDecoder().decode(Envelope.self, from: data)
         guard decoded.v == ChatProtocol.version else {
-            throw ChatCoreError.protocolVersionMismatch(got: decoded.v, want: ChatProtocol.version)
+            throw MeshCoreError.protocolVersionMismatch(got: decoded.v, want: ChatProtocol.version)
         }
         return decoded
     }
@@ -135,7 +135,7 @@ public struct Envelope: Codable, Sendable, Equatable, Hashable {
 
     /// Sign this envelope in place with the given keystore.
     public mutating func sign(with keystore: some IdentityKeystore) throws {
-        guard sig == nil else { throw ChatCoreError.alreadySigned }
+        guard sig == nil else { throw MeshCoreError.alreadySigned }
         sig = try keystore.sign(try signingBytes())
     }
 

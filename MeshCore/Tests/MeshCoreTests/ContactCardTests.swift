@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import ChatCore
+@testable import MeshCore
 
 struct ContactCardTests {
     @Test func qrPayloadRoundTrip() throws {
@@ -17,7 +17,7 @@ struct ContactCardTests {
         )
 
         let qr = try CardCodec.qrPayload(for: card)
-        #expect(qr.hasPrefix("p2pchat://card?d="))
+        #expect(qr.hasPrefix("meshage://card?d="))
 
         guard case let .card(parsed) = try CardCodec.parse(qr) else {
             Issue.record("expected .card")
@@ -53,8 +53,8 @@ struct ContactCardTests {
     }
 
     @Test func garbageRejected() {
-        #expect(throws: Error.self) { _ = try CardCodec.parse("p2pchat://card?d=!!!") }
-        #expect(throws: Error.self) { _ = try CardCodec.parse("p2pchat://card?d=eyJub25zZW5zZSI6MX0") }
+        #expect(throws: Error.self) { _ = try CardCodec.parse("meshage://card?d=!!!") }
+        #expect(throws: Error.self) { _ = try CardCodec.parse("meshage://card?d=eyJub25zZW5zZSI6MX0") }
         #expect(throws: Error.self) { _ = try CardCodec.parse("") }
     }
 

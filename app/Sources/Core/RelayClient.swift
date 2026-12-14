@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import Foundation
 
 /// Connection state to a relay, surfaced in UI.
@@ -73,9 +73,9 @@ final class RelayClient: ObservableObject {
             //    unsigned; the relay proves nothing yet and the client pins no
             //    relay identity in v1 — see relayFingerprint note below).
             let challenge = try await receiveOnce(task)
-            print("p2pchat-relay: challenge received type=\(challenge.type.rawValue)")
+            print("meshage-relay: challenge received type=\(challenge.type.rawValue)")
             guard challenge.type == .hello, let nonce = challenge.body else {
-                throw ChatCoreError.invalidEnvelope("relay challenge malformed")
+                throw MeshCoreError.invalidEnvelope("relay challenge malformed")
             }
             // The challenge carries no sender bundle on the wire, so the TOFU
             // relay pin (`relayFingerprint`) cannot be established from it in
@@ -87,13 +87,13 @@ final class RelayClient: ObservableObject {
             var reply = Envelope(type: .hello, sender: ks.publicBundle.base64, body: nonce)
             try reply.sign(with: ks)
             try await sendEnvelope(reply)
-            print("p2pchat-relay: signed hello sent")
+            print("meshage-relay: signed hello sent")
 
             state = .connected
 
             // 3. Pull the inbox, then live-pump forever.
             try await fetch()
-            print("p2pchat-relay: connected and pumping")
+            print("meshage-relay: connected and pumping")
 
             while !Task.isCancelled {
                 do {
@@ -103,12 +103,12 @@ final class RelayClient: ObservableObject {
                     // Relay error frames (`{"relayError":...}`) are valid JSON
                     // but not envelopes — log and keep the connection alive
                     // instead of tearing it down (they carry per-request errors).
-                    print("p2pchat-relay: non-envelope frame (relay error?) — tolerated")
+                    print("meshage-relay: non-envelope frame (relay error?) — tolerated")
                     continue
                 }
             }
         } catch {
-            print("p2pchat-relay: connection failed: \(error)")
+            print("meshage-relay: connection failed: \(error)")
             state = .failed(error.localizedDescription)
             disconnect()
         }
@@ -149,7 +149,7 @@ final class RelayClient: ObservableObject {
 
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw ChatCoreError.cryptoFailure("registration rejected")
+            throw MeshCoreError.cryptoFailure("registration rejected")
         }
         _ = data
     }
@@ -160,7 +160,7 @@ final class RelayClient: ObservableObject {
     }
 
     func sendEnvelope(_ env: Envelope) async throws {
-        guard let task else { throw ChatCoreError.transportClosed }
+        guard let task else { throw MeshCoreError.transportClosed }
         let data = try env.encoded()
         try await task.send(.string(String(data: data, encoding: .utf8) ?? ""))
     }
@@ -187,17 +187,17 @@ final class RelayClient: ObservableObject {
 
         let (_, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw ChatCoreError.cryptoFailure("blob upload rejected")
+            throw MeshCoreError.cryptoFailure("blob upload rejected")
         }
     }
 
     func getBlob(id: String) async throws -> Data {
         var components = URLComponents(url: relayURL, resolvingAgainstBaseURL: false)!
         components.path = "/blob/\(id)"
-        guard let url = components.url else { throw ChatCoreError.cryptoFailure("bad blob id") }
+        guard let url = components.url else { throw MeshCoreError.cryptoFailure("bad blob id") }
         let (data, response) = try await URLSession.shared.data(from: url)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw ChatCoreError.cryptoFailure("blob not found")
+            throw MeshCoreError.cryptoFailure("blob not found")
         }
         return data
     }
@@ -219,7 +219,7 @@ final class RelayClient: ObservableObject {
         case let .data(data):
             return try Envelope.decode(data)
         @unknown default:
-            throw ChatCoreError.transportClosed
+            throw MeshCoreError.transportClosed
         }
     }
 }

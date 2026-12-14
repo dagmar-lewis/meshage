@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import Foundation
 
 /// One envelope waiting in an inbox: its on-disk filename plus the decoded

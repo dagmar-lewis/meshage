@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import PhotosUI
 import SwiftUI
 

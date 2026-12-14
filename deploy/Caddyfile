@@ -1,4 +1,4 @@
-# p2p-chat relay — TLS termination for the VPS + domain exposure mode
+# meshage relay — TLS termination for the VPS + domain exposure mode
 # (PLAN §7, mode 1; see deploy/README.md and docs/self-host-guide.md).
 #
 # Setup: replace both occurrences of chat.example.com with your DNS name.

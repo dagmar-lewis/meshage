@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import Foundation
 
 /// Bonjour advertise + browse for `lan` mode (PLAN §3): zero-config direct chat

@@ -16,7 +16,7 @@ let package = Package(
         // "APNS" (target), exported alongside the types-only "APNSCore".
         .package(url: "https://github.com/swift-server-community/APNSwift.git", from: "5.0.0"),
         // Shared protocol types — routing-ID formatting/validation (PLAN §5).
-        .package(path: "../ChatCore"),
+        .package(path: "../MeshCore"),
         // P-256 key parsing for the APNs .p8 auth key.
         .package(url: "https://github.com/apple/swift-crypto.git", "3.5.0"..<"4.0.0"),
         // NIOCore types used by the APNs client (event-loop group provider).
@@ -29,7 +29,7 @@ let package = Package(
                 .product(name: "Vapor", package: "vapor"),
                 .product(name: "APNS", package: "APNSwift"),
                 .product(name: "Crypto", package: "swift-crypto"),
-                .product(name: "ChatCore", package: "ChatCore"),
+                .product(name: "MeshCore", package: "MeshCore"),
                 .product(name: "NIOCore", package: "swift-nio"),
             ],
             path: "Sources/push-gateway"

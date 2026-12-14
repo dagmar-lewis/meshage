@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import CryptoKit
 import SwiftUI
 
@@ -23,7 +23,7 @@ final class BlobService: ObservableObject {
 
     /// Encrypt + upload to the relay blob store.
     func upload(_ data: Data, blobID: String, peer: IdentityPublicBundle) async throws {
-        guard let relay else { throw ChatCoreError.transportClosed }
+        guard let relay else { throw MeshCoreError.transportClosed }
         let key = try identity.agreementSource.blobKey(with: peer, blobID: blobID)
         let ciphertext = try BlobCrypto.encrypt(data, key: key)
         try await relay.putBlob(id: blobID, data: ciphertext)
@@ -43,7 +43,7 @@ final class BlobService: ObservableObject {
             // Verify against the announced ciphertext hash before decrypting.
             let hex = Data(SHA256.hash(data: ciphertext)).hexString
             guard hex == meta.sha256.lowercased() else {
-                throw ChatCoreError.cryptoFailure("blob hash mismatch")
+                throw MeshCoreError.cryptoFailure("blob hash mismatch")
             }
             let key = try identity.agreementSource.blobKey(with: peer, blobID: meta.blobID)
             let plaintext = try BlobCrypto.decrypt(ciphertext, key: key)

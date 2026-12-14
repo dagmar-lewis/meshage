@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import Foundation
 import Logging
 
@@ -17,7 +17,7 @@ protocol ClientSocket: AnyObject, Sendable {
 }
 
 /// Relay-only error frames (PLAN §7): plain JSON
-/// `{"relayError":"<code>","detail":"..."}`, distinct from ChatCore envelopes
+/// `{"relayError":"<code>","detail":"..."}`, distinct from MeshCore envelopes
 /// so clients can treat them as per-message or fatal-connection errors.
 enum RelayErrorFrame: String, Sendable {
     case auth

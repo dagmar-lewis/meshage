@@ -52,13 +52,13 @@ public struct ContactCard: Codable, Sendable, Equatable {
     /// Validate structure: decodeable bundle, sane alias, plausible relay URL.
     public func validate() throws {
         guard identity != nil else {
-            throw ChatCoreError.cardDecodeFailure("identity bundle malformed")
+            throw MeshCoreError.cardDecodeFailure("identity bundle malformed")
         }
         guard !alias.isEmpty, alias.count <= 64 else {
-            throw ChatCoreError.cardDecodeFailure("alias must be 1–64 characters")
+            throw MeshCoreError.cardDecodeFailure("alias must be 1–64 characters")
         }
         if let relay, !(relay.hasPrefix("https://") || relay.hasPrefix("http://")) {
-            throw ChatCoreError.cardDecodeFailure("relay URL must be http(s)")
+            throw MeshCoreError.cardDecodeFailure("relay URL must be http(s)")
         }
     }
 }
@@ -66,7 +66,7 @@ public struct ContactCard: Codable, Sendable, Equatable {
 /// Encode/decode cards for QR codes, share sheets, and short links.
 public enum CardCodec {
 
-    /// URL scheme for QR payloads: `p2pchat://card?d=<base64url(json)>`.
+    /// URL scheme for QR payloads: `meshage://card?d=<base64url(json)>`.
     /// Base64url keeps QR payload compact and alphanumeric-heavy.
     public static func qrPayload(for card: ContactCard) throws -> String {
         let encoder = JSONEncoder()
@@ -76,7 +76,7 @@ public enum CardCodec {
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
-        return "p2pchat://card?d=\(b64)"
+        return "meshage://card?d=\(b64)"
     }
 
     /// Parse a scanned string. Accepts the QR scheme, a bare base64/json card,
@@ -89,18 +89,18 @@ public enum CardCodec {
     public static func parse(_ raw: String) throws -> Parsed {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if trimmed.hasPrefix("p2pchat://card") {
+        if trimmed.hasPrefix("meshage://card") {
             guard let url = URL(string: trimmed),
                   let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
                   let d = components.queryItems?.first(where: { $0.name == "d" })?.value else {
-                throw ChatCoreError.cardDecodeFailure("bad card URL")
+                throw MeshCoreError.cardDecodeFailure("bad card URL")
             }
             return .card(try decodeBase64URL(d))
         }
 
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
             guard let url = URL(string: trimmed) else {
-                throw ChatCoreError.cardDecodeFailure("bad link URL")
+                throw MeshCoreError.cardDecodeFailure("bad link URL")
             }
             // Short link or direct .json card URL — caller fetches it.
             return .link(url)
@@ -123,19 +123,19 @@ public enum CardCodec {
                 } else if let data, let response {
                     continuation.resume(returning: (data, response))
                 } else {
-                    continuation.resume(throwing: ChatCoreError.cardDecodeFailure("empty card response"))
+                    continuation.resume(throwing: MeshCoreError.cardDecodeFailure("empty card response"))
                 }
             }.resume()
         }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw ChatCoreError.cardDecodeFailure("card link fetch failed")
+            throw MeshCoreError.cardDecodeFailure("card link fetch failed")
         }
         // Hosted card may be JSON or the QR payload form.
         if let text = String(data: data, encoding: .utf8) {
             if text.contains("\"pub\"") { return try decodeJSON(data) }
             return try decodeBase64URL(text.trimmingCharacters(in: .whitespacesAndNewlines))
         }
-        throw ChatCoreError.cardDecodeFailure("card link returned no text")
+        throw MeshCoreError.cardDecodeFailure("card link returned no text")
     }
 
     // MARK: Internals
@@ -152,7 +152,7 @@ public enum CardCodec {
             .replacingOccurrences(of: "_", with: "/")
         while b64.count % 4 != 0 { b64 += "=" }
         guard let data = Data(base64Encoded: b64) else {
-            throw ChatCoreError.cardDecodeFailure("payload is not base64")
+            throw MeshCoreError.cardDecodeFailure("payload is not base64")
         }
         return try decodeJSON(data)
     }

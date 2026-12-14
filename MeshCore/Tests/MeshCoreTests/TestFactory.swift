@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import ChatCore
+@testable import MeshCore
 
 /// Shared test helpers.
 enum TestFactory {

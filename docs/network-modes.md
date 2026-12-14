@@ -1,4 +1,4 @@
-# p2p-chat network modes
+# meshage network modes
 
 How two devices reach each other directly, and what happens when they cannot.
 Source: [PLAN.md §3](../PLAN.md) (transport options, SETTLED), §4 (networking).

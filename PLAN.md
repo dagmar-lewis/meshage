@@ -1,4 +1,4 @@
-# P2P Chat over Tailscale — Plan (v4)
+# Meshage over Tailscale — Plan (v4)
 
 Public iOS app (native Swift). Messages are end-to-end encrypted. Direct device-to-device
 delivery when two devices are **reachable through any network layer** — Tailscale, NetBird,
@@ -107,7 +107,7 @@ Two node roles, one wire protocol, one codebase for servers:
 
 ## 5. Wire protocol — SETTLED (keep it portable)
 
-- **Pure Swift end-to-end**: app, relay, push gateway all use `ChatCore`. Codec kept trivially
+- **Pure Swift end-to-end**: app, relay, push gateway all use `MeshCore`. Codec kept trivially
   portable (JSON + base64) so a future Kotlin/Android client is a ~100-line port.
 - JSON UTF-8 envelopes, one per WebSocket message; binary fields base64.
 - Attachments: chunked binary messages, ~256 KiB chunks, stored as blobs with TTL.
@@ -130,7 +130,7 @@ Two node roles, one wire protocol, one codebase for servers:
   upgrade path to Double Ratchet.
 - Groups: **sender keys** distributed over pairwise encrypted channels (Signal-style).
   MVP group cap ~20 members; MLS is a later upgrade, not a v1 dependency.
-- All crypto in `ChatCore` (SwiftCrypto) — shared by app, relay, and push gateway.
+- All crypto in `MeshCore` (SwiftCrypto) — shared by app, relay, and push gateway.
 
 ## 7. Relays — SETTLED
 
@@ -189,7 +189,7 @@ Repo layout:
 
 ```
 app/           SwiftUI iOS app
-ChatCore/      SPM package: envelope codec, crypto, endpoint/dialer traits (shared everywhere)
+MeshCore/      SPM package: envelope codec, crypto, endpoint/dialer traits (shared everywhere)
 relay/         Vapor relay — the ONE Docker image (default + self-host)
 push-gateway/  Vapor APNs gateway (Docker, same VPS as default relay)
 deploy/        docker-compose, Caddyfile, Funnel setup script

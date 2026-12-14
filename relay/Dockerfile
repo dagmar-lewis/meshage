@@ -1,6 +1,6 @@
 # The ONE relay image (PLAN §7).
 #
-# BUILD CONTEXT IS THE REPO ROOT — the image needs ../ChatCore copied in, so
+# BUILD CONTEXT IS THE REPO ROOT — the image needs ../MeshCore copied in, so
 # build from the repository root, not from relay/:
 #
 #   docker build -f relay/Dockerfile .          (from repo root)
@@ -9,7 +9,7 @@
 FROM swift:6.4-noble AS build
 
 WORKDIR /build
-COPY ChatCore /build/ChatCore
+COPY MeshCore /build/MeshCore
 COPY relay /build/relay
 WORKDIR /build/relay
 # Static stdlib keeps the runtime image self-contained.

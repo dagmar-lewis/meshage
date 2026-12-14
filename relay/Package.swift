@@ -14,8 +14,8 @@ let package = Package(
         .package(url: "https://github.com/vapor/vapor.git", from: "4.100.0"),
         // HTTP client used by the fire-and-forget push hook (PLAN §8).
         .package(url: "https://github.com/swift-server/async-http-client.git", from: "1.21.0"),
-        // The shared protocol library — the relay speaks ChatCore envelopes (PLAN §5).
-        .package(path: "../ChatCore"),
+        // The shared protocol library — the relay speaks MeshCore envelopes (PLAN §5).
+        .package(path: "../MeshCore"),
         // ByteBuffer for the push-hook request bodies (shared with async-http-client).
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.65.0"),
     ],
@@ -26,7 +26,7 @@ let package = Package(
                 .product(name: "Vapor", package: "vapor"),
                 .product(name: "AsyncHTTPClient", package: "async-http-client"),
                 .product(name: "NIOCore", package: "swift-nio"),
-                .product(name: "ChatCore", package: "ChatCore"),
+                .product(name: "MeshCore", package: "MeshCore"),
             ],
             path: "Sources/relay"
         ),

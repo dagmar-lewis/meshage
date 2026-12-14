@@ -1,4 +1,4 @@
-import ChatCore
+import MeshCore
 import Combine
 import CryptoKit
 import Foundation
@@ -199,7 +199,7 @@ final class MessageService: ObservableObject {
     /// Returns the endpoint that worked, or nil.
     private func sendDirect(_ envelope: Envelope, contact: Contact) async -> Endpoint? {
         guard let peerBundle = contact.identity, let fp = peerBundle.fingerprint else {
-            print("p2pchat-send: no peer fingerprint for \(contact.alias)")
+            print("meshage-send: no peer fingerprint for \(contact.alias)")
             return nil
         }
         let candidates = DialerPlan.candidates(
@@ -207,7 +207,7 @@ final class MessageService: ObservableObject {
             lastGood: contact.lastGood
         )
         guard !candidates.isEmpty else {
-            print("p2pchat-send: no candidate endpoints for \(contact.alias)")
+            print("meshage-send: no candidate endpoints for \(contact.alias)")
             return nil
         }
 
@@ -229,17 +229,17 @@ final class MessageService: ObservableObject {
 
             let peer = PeerSession(transport: transport, expectedFingerprint: fp)
             _ = try await peer.handshakeDialer(myBundle: identity.bundle, keystore: identity.keystore)
-            print("p2pchat-send: direct handshake ok via \(workingEndpoint?.displayString ?? "?")")
+            print("meshage-send: direct handshake ok via \(workingEndpoint?.displayString ?? "?")")
 
             registerDirectSession(routingID: contact.routingID, transport: transport)
 
             try await transport.send(envelope)
-            print("p2pchat-send: envelope \(envelope.id) sent directly, waiting for ack")
+            print("meshage-send: envelope \(envelope.id) sent directly, waiting for ack")
             await awaitDirectAck(envelope.id)
             if let workingEndpoint { lastGood[contact.routingID] = workingEndpoint }
             return workingEndpoint
         } catch {
-            print("p2pchat-send: direct path failed: \(error)")
+            print("meshage-send: direct path failed: \(error)")
             return nil
         }
     }
@@ -258,7 +258,7 @@ final class MessageService: ObservableObject {
 
     private func sendViaRelay(_ envelope: Envelope, messageID: String, contact: Contact) async {
         guard let relay = relayClient else {
-            print("p2pchat-send: no relay client configured")
+            print("meshage-send: no relay client configured")
             store.markMessageState(messageID: messageID, state: .failed)
             Haptics.error()
             return
@@ -271,12 +271,12 @@ final class MessageService: ObservableObject {
             }
         }
         do {
-            print("p2pchat-send: routing \(envelope.id) via relay")
+            print("meshage-send: routing \(envelope.id) via relay")
             try await relay.route(envelope)
             store.markMessageState(messageID: messageID, state: .sent)
             store.clearOutbox(messageID: messageID)
         } catch {
-            print("p2pchat-send: relay fallback failed: \(error)")
+            print("meshage-send: relay fallback failed: \(error)")
             store.markMessageState(messageID: messageID, state: .failed)
             Haptics.error()
         }

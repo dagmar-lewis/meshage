@@ -1,4 +1,4 @@
-# p2p-chat threat model
+# meshage threat model
 
 Honest and concrete. The design's core claim (PLAN §1/§2): **the tunnel was
 never the security boundary — identity is.** Identity is a P-256 keypair in the

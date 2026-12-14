@@ -140,9 +140,9 @@ enum ChatCiphersuite {
         HPKE.Ciphersuite(kem: .P256_HKDF_SHA256, kdf: .HKDF_SHA256, aead: .AES_GCM_128)
     }
 
-    /// Context separation: "p2pchat/<version>/<purpose>".
+    /// Context separation: "meshage/<version>/<purpose>".
     static func info(_ purpose: String) -> Data {
-        Data("p2pchat/\(ChatProtocol.version)/\(purpose)".utf8)
+        Data("meshage/\(ChatProtocol.version)/\(purpose)".utf8)
     }
 }
 
@@ -173,7 +173,7 @@ public final class SoftwareIdentityKeystore: IdentityKeystore, @unchecked Sendab
 
     public func seal(_ plaintext: Data, to recipient: IdentityPublicBundle, info: Data) throws -> SealedBody {
         guard let recipientKey = recipient.agreementKey else {
-            throw ChatCoreError.cryptoFailure("recipient agreement key malformed")
+            throw MeshCoreError.cryptoFailure("recipient agreement key malformed")
         }
         var sender = try HPKE.Sender(
             recipientKey: recipientKey,

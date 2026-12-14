@@ -85,7 +85,7 @@ public struct DialerPlan: Sendable {
         var outcomes: [DialOutcome] = []
         var remaining = candidates
         guard !remaining.isEmpty else {
-            throw ChatCoreError.invalidEndpoint("no candidate endpoints")
+            throw MeshCoreError.invalidEndpoint("no candidate endpoints")
         }
 
         // Phase 1: last-good (or simply the first candidate) alone, short timeout.
@@ -106,7 +106,7 @@ public struct DialerPlan: Sendable {
 
         // Phase 2: race the rest in parallel; first success wins, losers cancelled.
         guard !remaining.isEmpty else {
-            throw ChatCoreError.transportClosed
+            throw MeshCoreError.transportClosed
         }
         return try await withThrowingTaskGroup(of: (Int, any PeerTransport, Duration).self) { group in
             let clock = ContinuousClock()
@@ -141,7 +141,7 @@ public struct DialerPlan: Sendable {
             }
             group.cancelAll()
             guard let winnerKey = successes.keys.min(), let winner = successes[winnerKey] else {
-                throw ChatCoreError.transportClosed
+                throw MeshCoreError.transportClosed
             }
             return (winner, outcomes)
         }
@@ -166,7 +166,7 @@ public func withTimeout<T: Sendable>(
         group.addTask { try await operation() }
         group.addTask {
             try await Task.sleep(for: timeout)
-            throw ChatCoreError.transportClosed
+            throw MeshCoreError.transportClosed
         }
         let result = try await group.next()!
         group.cancelAll()
