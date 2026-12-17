@@ -46,7 +46,13 @@ final class RelayClient: ObservableObject {
     /// on every subsequent connect via the signed challenge envelope.
     var relayFingerprint: Data?
 
-    private let relayURL: URL
+    private let baseURL: URL
+    /// True when the operator typed the relay WITHOUT a scheme (RelayURL
+    /// normalized it to https) — enables the one-shot http fallback below.
+    private let schemeImplicit: Bool
+    /// "https" unless downgraded once after a TLS failure (bare-IP / LAN
+    /// relays without certificates — the any-URL contract, PLAN-v5 §3).
+    private var effectiveScheme = "https"
     private let keystore: @MainActor () -> SecKeyKeystore
     private let socket = RelaySocket()
 
@@ -64,8 +70,9 @@ final class RelayClient: ObservableObject {
     static let heartbeatIntervalSeconds: UInt64 = 30
     static let heartbeatTimeoutSeconds: UInt64 = 10
 
-    init(url: URL, keystore: @escaping @MainActor () -> SecKeyKeystore) {
-        self.relayURL = url
+    init(url: URL, schemeImplicit: Bool = false, keystore: @escaping @MainActor () -> SecKeyKeystore) {
+        self.baseURL = url
+        self.schemeImplicit = schemeImplicit
         self.keystore = keystore
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let satisfied = path.status == .satisfied || path.status == .requiresConnection
@@ -80,6 +87,29 @@ final class RelayClient: ObservableObject {
         pathMonitor.cancel()
     }
 
+    // MARK: URL derivation (canonical base → ws/api endpoints)
+
+    /// `wss://host/ws` / `ws://host/ws`. The scheme follows the base URL the
+    /// operator chose (explicit `http://` relays stay plain — they speak no
+    /// TLS); `effectiveScheme` only steers implicit-scheme inputs during the
+    /// one-shot https→http fallback.
+    private var wsURL: URL? {
+        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+        if schemeImplicit {
+            components?.scheme = effectiveScheme == "http" ? "ws" : "wss"
+        } else {
+            components?.scheme = baseURL.scheme == "http" ? "ws" : "wss"
+        }
+        components?.path = "/ws"
+        return components?.url
+    }
+
+    private func apiURL(_ path: String) -> URL? {
+        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+        components?.path = path
+        return components?.url
+    }
+
     // MARK: Connection lifecycle
 
     func connect() {
@@ -89,10 +119,7 @@ final class RelayClient: ObservableObject {
         suspended = false
         state = .connecting
 
-        var components = URLComponents(url: relayURL, resolvingAgainstBaseURL: false)!
-        components.scheme = components.scheme == "http" ? "ws" : "wss"
-        components.path = "/ws"
-        guard let wsURL = components.url else {
+        guard let wsURL else {
             state = .failed("bad relay URL")
             return
         }
@@ -234,6 +261,26 @@ final class RelayClient: ObservableObject {
 
     private func connectionFailed(_ error: Error) {
         guard !suspended else { return }
+        // One-shot scheme fallback (any-URL contract): a relay entered without
+        // a scheme defaults to https; when TLS fails against it — a bare-IP or
+        // LAN relay with no certificate — retry once over plain http before
+        // backing off. Only for implicit schemes: someone who typed https://
+        // asked for TLS and gets an honest failure instead.
+        if schemeImplicit, effectiveScheme == "https", Self.isTLSError(error) {
+            Logger(subsystem: "app.meshage", category: "relay")
+                .info("TLS failed against an implicit-https relay — retrying once over plain http")
+            effectiveScheme = "http"
+            reconnectAttempts = 0
+            heartbeatTask?.cancel()
+            heartbeatTask = nil
+            state = .connecting
+            sessionTask = Task { [weak self] in
+                await self?.socket.close()
+                guard let wsURL = self?.wsURL else { return }
+                await self?.runSession(url: wsURL)
+            }
+            return
+        }
         Logger(subsystem: "app.meshage", category: "relay")
             .info("connection failed: \(String(describing: error), privacy: .public)")
         state = .failed("reconnecting…")
@@ -242,6 +289,14 @@ final class RelayClient: ObservableObject {
         heartbeatTask = nil
         Task { await socket.close() }
         scheduleReconnect()
+    }
+
+    /// URLSession TLS-handshake failures (URLError domain, cert/auth codes).
+    private static func isTLSError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain else { return false }
+        let code = URLError.Code(rawValue: nsError.code)
+        return code == .secureConnectionFailed || code == .serverCertificateUntrusted
     }
 
     /// One inbound wire frame: an envelope, a relay control frame, or noise.
@@ -288,9 +343,7 @@ final class RelayClient: ObservableObject {
     /// Signed registration (abuse control, PLAN §7). Sig over "register".
     func register() async throws {
         let ks = keystore()
-        var components = URLComponents(url: relayURL, resolvingAgainstBaseURL: false)!
-        components.path = "/register"
-        guard let url = components.url else { return }
+        guard let url = apiURL("/register") else { return }
 
         let sig = try ks.sign(Data("register".utf8))
         var request = URLRequest(url: url)
@@ -349,9 +402,7 @@ final class RelayClient: ObservableObject {
     /// Upload an (already client-encrypted) blob; `progress` receives
     /// (totalBytesSent, totalBytesExpected) as the body streams out.
     func putBlob(id: String, data: Data, progress: (@Sendable (Int64, Int64) -> Void)? = nil) async throws {
-        var components = URLComponents(url: relayURL, resolvingAgainstBaseURL: false)!
-        components.path = "/blob/\(id)"
-        guard let url = components.url else { return }
+        guard let url = apiURL("/blob/\(id)") else { return }
         let ks = keystore()
 
         var request = URLRequest(url: url)
@@ -383,9 +434,7 @@ final class RelayClient: ObservableObject {
     }
 
     func getBlob(id: String) async throws -> Data {
-        var components = URLComponents(url: relayURL, resolvingAgainstBaseURL: false)!
-        components.path = "/blob/\(id)"
-        guard let url = components.url else { throw MeshCoreError.cryptoFailure("bad blob id") }
+        guard let url = apiURL("/blob/\(id)") else { throw MeshCoreError.cryptoFailure("bad blob id") }
         let (data, response) = try await URLSession.shared.data(from: url)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw MeshCoreError.cryptoFailure("blob not found")

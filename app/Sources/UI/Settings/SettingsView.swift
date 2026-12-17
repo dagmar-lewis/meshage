@@ -152,7 +152,9 @@ struct IdentitySettingsView: View {
     }
 }
 
-/// Relay configuration (self-host friendly, PLAN §7).
+/// Relay configuration (self-host friendly, PLAN §7; any-URL contract
+/// PLAN-v5 §3): accepts whatever the operator has — bare host, IP:port, IPv6,
+/// http(s)/ws(s) or no scheme — and stores one canonical base.
 struct RelaySettingsView: View {
     @EnvironmentObject private var store: ChatStore
     @EnvironmentObject private var messages: MessageService
@@ -161,27 +163,22 @@ struct RelaySettingsView: View {
     var body: some View {
         List {
             Section {
-                TextField("https://relay.example.com", text: $relayURL)
+                TextField("relay.example.com — or an IP, with or without https://", text: $relayURL, axis: .vertical)
                     .keyboardType(.URL)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
-                    .font(.system(size: 14, design: .monospaced))
-                Button("Save and connect") {
-                    let trimmed = relayURL.trimmingCharacters(in: .whitespaces)
-                    if trimmed.isEmpty {
-                        store.setSetting("relay.url", nil)
-                    } else {
-                        store.setSetting("relay.url", trimmed)
-                    }
-                    messages.relayClient?.disconnect()
-                    messages.relayClient = nil
-                    messages.startRelay()
+                    .font(.body.monospaced())
+                if let normalized = RelayURL.normalize(relayURL), normalized.baseURL != relayURL.trimmingCharacters(in: .whitespaces) {
+                    LabeledRow(label: "Will connect to", value: normalized.baseURL)
                 }
-                .disabled(!relayURLIsValid)
+                Button("Save and connect") {
+                    save()
+                }
+                .disabled(!isValid)
             } header: {
                 Text("Relay URL")
             } footer: {
-                Text("Any relay running the one Docker image works — the developer's default, or your own on a VPS or home box (see the self-host guide). Messages ride it encrypted; the relay sees only who-sent-what metadata.")
+                footer
             }
 
             Section {
@@ -202,8 +199,36 @@ struct RelaySettingsView: View {
         }
     }
 
-    private var relayURLIsValid: Bool {
-        relayURL.hasPrefix("https://") || relayURL.hasPrefix("http://")
+    private var isValid: Bool {
+        let trimmed = relayURL.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { return true } // clearing is valid — disconnect
+        return RelayURL.normalize(trimmed) != nil
+    }
+
+    private func save() {
+        let trimmed = relayURL.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            store.setSetting("relay.url", nil)
+            store.setSetting("relay.urlImplicit", nil)
+        } else if let normalized = RelayURL.normalize(trimmed) {
+            store.setSetting("relay.url", normalized.baseURL)
+            store.setSetting("relay.urlImplicit", normalized.schemeExplicit ? nil : "1")
+        }
+        messages.relayClient?.disconnect()
+        messages.relayClient = nil
+        messages.startRelay()
+    }
+
+    @ViewBuilder
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            Text("Any relay running the one Docker image works — the developer's default, or your own on a VPS, home box, Tailscale address, or plain LAN IP. Type it however you have it; Meshage fills in https:// when you leave the scheme off. Messages ride it encrypted; the relay sees only who-sent-what metadata.")
+            if RelayURL.normalize(relayURL)?.baseURL.hasPrefix("http://") == true {
+                Label("Plain HTTP exposes message metadata (who talks to whom, sizes, timing) on the network — content stays encrypted. Prefer https:// or a Caddy/Funnel front end.", systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(Palette.relayed)
+            }
+        }
     }
 
     private var relayStatusText: String {

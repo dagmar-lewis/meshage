@@ -39,6 +39,11 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         ITSAppUsesNonExemptEncryption: false
+        # Any-URL contract (PLAN-v5 §3): users point the app at arbitrary
+        # self-hosted relay URLs, including plain-HTTP LAN/bare-IP relays.
+        # Content is E2E-encrypted regardless; TLS is recommended in docs.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
         NSLocalNetworkUsageDescription: "Meshage finds nearby contacts on your Wi-Fi to deliver messages and place calls directly between devices, without any server."
         NSBonjourServices:
           - "_chat._tcp"

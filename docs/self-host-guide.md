@@ -134,6 +134,20 @@ Same stack as Option A, hosted at home:
 
 ISP blocks inbound 80/443? Use Option B instead.
 
+## Bare IP / plain HTTP (quick and dirty)
+
+For a home lab or a friend's box with no domain and no certificate, the app
+accepts the relay however you have it — `192.168.1.10:8080`,
+`http://100.64.0.5:8080`, `my-imac.local:8080`, with or without a scheme.
+A URL typed without a scheme is assumed to be **https**; if the TLS handshake
+fails there (no certificate), the app retries once over plain **http** and
+remembers that for the session. Message content is end-to-end encrypted in
+every case.
+
+**What plain HTTP costs you:** anyone on the network path sees *metadata* —
+who talks to whom (fingerprints), message sizes, timing. Content stays safe.
+For anything beyond a trusted LAN/tailnet, put TLS in front (Option A or B).
+
 ## Register the relay in the app
 
 1. iOS app → **Settings → Relay** → paste the URL

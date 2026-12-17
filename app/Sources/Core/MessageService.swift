@@ -95,7 +95,11 @@ final class MessageService: ObservableObject {
             store.setSetting("relay.url", fallback)
         }
         guard let urlString = store.setting("relay.url"), let url = URL(string: urlString) else { return }
-        let client = RelayClient(url: url, keystore: { [identity] in identity.keystore })
+        // The any-URL contract: Settings stores the RelayURL-normalized base
+        // plus whether the operator typed a scheme — implicit schemes may fall
+        // back to plain http after a TLS failure (PLAN-v5 §3).
+        let schemeImplicit = store.setting("relay.urlImplicit") == "1"
+        let client = RelayClient(url: url, schemeImplicit: schemeImplicit, keystore: { [identity] in identity.keystore })
         relayClient = client
         blob.relay = client
         client.$state
