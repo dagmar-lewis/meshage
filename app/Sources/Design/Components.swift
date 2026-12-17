@@ -35,7 +35,10 @@ enum ReachabilityState: Equatable {
     }
 }
 
-/// Message delivery state chip — small, quiet, only visible when informative.
+/// Message delivery state chip — legible, honest, per the glyph ladder
+/// (PLAN-v5 §4.1 / Direction A: monospace means machine truth):
+/// sending (clock) → sent (one check) → delivered (two-check circle) →
+/// read (filled). Failed is red with an actionable hint.
 enum MessageDeliveryState: String, Codable, Equatable {
     case sending
     case sent
@@ -49,7 +52,19 @@ enum MessageDeliveryState: String, Codable, Equatable {
         case .sent: return "checkmark"
         case .delivered: return "checkmark.circle"
         case .read: return "checkmark.circle.fill"
-        case .failed: return "exclamationmark.circle"
+        case .failed: return "exclamationmark.circle.fill"
+        }
+    }
+
+    /// One plain word — the bubble shows the glyph, a failed bubble shows
+    /// "Not sent" with tap-to-retry (Signal's ladder, Meshage wording).
+    var label: String? {
+        switch self {
+        case .sending: return "Sending"
+        case .sent: return "Sent"
+        case .delivered: return "Delivered"
+        case .read: return "Read"
+        case .failed: return "Not sent"
         }
     }
 }
@@ -83,6 +98,70 @@ struct FingerprintView: View {
             .font(compact ? .system(size: 12, weight: .medium, design: .monospaced) : .system(size: 15, weight: .medium, design: .monospaced))
             .foregroundStyle(Palette.textSecondary)
             .textSelection(.enabled)
+    }
+}
+
+/// The identity ribbon (Direction A signature element, PLAN-v5 §7.4): a
+/// contact's fingerprint as a grouped monospaced strip with a state edge.
+/// Unverified = amber edge, verified = verdigris, changed = red. Appears
+/// identically in My Card, Add Contact and Contact Detail.
+struct IdentityRibbon: View {
+    let fingerprint: String
+    /// Verification state drives the edge color (verification flow lands with
+    /// the safety-number compare screen; until then contacts start unverified).
+    enum State { case unverified, verified, changed }
+    var state: State = .unverified
+
+    private var edge: Color {
+        switch state {
+        case .unverified: return Palette.relayed
+        case .verified: return Palette.accent
+        case .changed: return Palette.unreachable
+        }
+    }
+
+    private var stateLabel: String {
+        switch state {
+        case .unverified: return "Not verified"
+        case .verified: return "Verified"
+        case .changed: return "Identity changed"
+        }
+    }
+
+    private var blocks: [String] {
+        let hex = fingerprint.replacingOccurrences(of: " ", with: "")
+        var result: [String] = []
+        var index = hex.startIndex
+        while index < hex.endIndex {
+            let end = hex.index(index, offsetBy: 8, limitedBy: hex.endIndex) ?? hex.endIndex
+            result.append(String(hex[index..<end]))
+            index = end
+        }
+        return result
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+            HStack(spacing: Theme.Space.xs) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(edge)
+                    .frame(width: 3)
+                Text(stateLabel.uppercased())
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(edge)
+                Spacer()
+            }
+            Text(blocks.joined(separator: " "))
+                .font(.callout.monospaced())
+                .foregroundStyle(Palette.textPrimary)
+                .textSelection(.enabled)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(Theme.Space.sm)
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.md))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Identity fingerprint, \(stateLabel)")
     }
 }
 

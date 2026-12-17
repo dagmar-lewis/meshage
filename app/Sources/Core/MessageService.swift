@@ -220,6 +220,13 @@ final class MessageService: ObservableObject {
         store.pendingOutbox().first(where: { $0.messageID == messageID })?.attempts ?? 0
     }
 
+    /// Tap-to-retry on a failed bubble (PLAN-v5 §6.2): forget the backoff and
+    /// drain immediately — the sealed envelope bytes are still in the outbox.
+    func retryFailed(messageID: String) {
+        store.updateOutbox(messageID: messageID, attempts: 0, nextRetryAt: 0, error: nil)
+        Task { await drainOutbox() }
+    }
+
     /// Full-jitter capped exponential (AWS study; PLAN-v5 §6.1), 1 s–60 s.
     private func retryDelay(attempts: Int) -> Double {
         let exponential = min(60.0, pow(2.0, Double(min(max(attempts, 1), 6))))

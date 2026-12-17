@@ -163,48 +163,60 @@ final class AppEnvironment: ObservableObject {
 struct MeshageApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var app = AppEnvironment()
-    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
-            Group {
-                if app.identity.isOnboarded {
-                    RootView()
-                } else {
-                    OnboardingView()
-                }
+            RootSelector()
+                // CallScreenPresenter must sit *below* the environmentObject
+                // injections — later chain transforms wrap earlier ones, and
+                // environment values only flow downward, never up to ancestors.
+                .modifier(CallScreenPresenter())
+                .environmentObject(app.store)
+                .environmentObject(app.identity)
+                .environmentObject(app.messages)
+                .environmentObject(app.messages.blob)
+                .environmentObject(app.calls)
+                .environmentObject(app.push)
+                .environmentObject(app)
+                .animation(Theme.Motion.defaultSpring, value: app.identity.isOnboarded)
+        }
+    }
+}
+
+/// Root switch. Observes `identity` directly — the old code read
+/// `app.identity.isOnboarded` through the app object, which never publishes,
+/// so onboarding→app transitions only worked by luck of unrelated re-renders.
+private struct RootSelector: View {
+    @EnvironmentObject private var identity: IdentityManager
+    @EnvironmentObject private var app: AppEnvironment
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        Group {
+            if identity.isOnboarded {
+                RootView()
+            } else {
+                OnboardingView()
             }
-            // CallScreenPresenter must sit *below* the environmentObject
-            // injections — later chain transforms wrap earlier ones, and
-            // environment values only flow downward, never up to ancestors.
-            .modifier(CallScreenPresenter())
-            .environmentObject(app.store)
-            .environmentObject(app.identity)
-            .environmentObject(app.messages)
-            .environmentObject(app.messages.blob)
-            .environmentObject(app.calls)
-            .environmentObject(app.push)
-            .environmentObject(app)
-            .animation(Theme.Motion.defaultSpring, value: app.identity.isOnboarded)
-            .onAppear {
-                app.debugOnboardIfNeeded()
-                if app.identity.isOnboarded { app.startServices() }
-            }
-            .onChange(of: scenePhase) { _, phase in
-                guard app.identity.isOnboarded else { return }
-                switch phase {
-                case .active:
-                    app.startServices()
-                    // iOS killed our sockets while suspended — validate with
-                    // a ping, reconnect if dead, then drain + sync (PLAN-v5 §6.4).
-                    app.messages.ensureConnected()
-                case .background:
-                    // Flush in-flight sends/acks inside a background task and
-                    // close the socket cleanly instead of leaving it half-open.
-                    app.messages.flushForBackground()
-                default:
-                    break
-                }
+        }
+        .onAppear {
+            app.debugOnboardIfNeeded()
+            if identity.isOnboarded { app.startServices() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            guard identity.isOnboarded else { return }
+            switch phase {
+            case .active:
+                app.startServices()
+                // iOS killed our sockets while suspended — validate with
+                // a ping, reconnect if dead, then drain + sync (PLAN-v5 §6.4).
+                app.messages.ensureConnected()
+            case .background:
+                // Flush in-flight sends/acks inside a background task and
+                // close the socket cleanly instead of leaving it half-open.
+                app.messages.flushForBackground()
+            default:
+                break
             }
         }
     }

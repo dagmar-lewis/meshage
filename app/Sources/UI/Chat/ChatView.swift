@@ -41,12 +41,21 @@ struct ChatView: View {
             ScrollView {
                 ScrollViewReader { proxy in
                     LazyVStack(spacing: Theme.Space.xs) {
-                        ForEach(messageList, id: \.id) { message in
+                        // The trust story, once, quietly (Direction A / SimpleX
+                        // pattern: an E2E notice at the start of every thread).
+                        E2ENoticeRow(peerAlias: contact?.alias ?? conversation.title)
+                        ForEach(Array(messageList.enumerated()), id: \.element.id) { index, message in
+                            if isDayBoundary(at: index) {
+                                DateSeparator(message: message)
+                            }
                             MessageBubble(
                                 message: message,
                                 isOutgoing: message.isOutgoing,
                                 peerAlias: contact?.alias ?? conversation.title,
-                                peerBundle: contact?.identity
+                                peerBundle: contact?.identity,
+                                onRetry: message.isOutgoing && message.deliveryState == .failed
+                                    ? { messages.retryFailed(messageID: message.id) }
+                                    : nil
                             )
                             .id(message.id)
                         }
@@ -102,8 +111,11 @@ struct ChatView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                HStack(spacing: Theme.Space.sm) {
-                    // Calls (M6): audio + video, one call at a time.
+                // Calls (M6): audio + video, one call at a time. Connection
+                // state deliberately stays out of the toolbar — it read as
+                // "broken" by default (PLAN-v5 §7.5); the truthful banner
+                // lives on the conversation list.
+                HStack(spacing: Theme.Space.md) {
                     Button {
                         calls.startCall(convID: conversation.id, video: false)
                     } label: {
@@ -116,10 +128,6 @@ struct ChatView: View {
                         Image(systemName: "video")
                     }
                     .disabled(calls.currentCall != nil)
-                    ConnectionBadge(
-                        state: messages.reachability[conversation.peerRoutingID]
-                            ?? (messages.relayState == .connected ? .relayed : .offline)
-                    )
                 }
             }
         }
@@ -130,6 +138,14 @@ struct ChatView: View {
         .onChange(of: messageList.count) { _, _ in
             messages.markConversationRead(convID: conversation.id)
         }
+    }
+
+    /// True when this message starts a new calendar day (date separators).
+    private func isDayBoundary(at index: Int) -> Bool {
+        let message = messageList[index]
+        if index == 0 { return true }
+        let previous = messageList[index - 1]
+        return !Calendar.current.isDate(Date(timeIntervalSince1970: message.ts / 1000), inSameDayAs: Date(timeIntervalSince1970: previous.ts / 1000))
     }
 
     /// Download incoming attachments lazily (relay blob store, PLAN §7).
@@ -234,8 +250,51 @@ struct AttachmentComposeView: View {
     }
 }
 
+/// The trust story at the top of every thread — one quiet row, plain words.
+struct E2ENoticeRow: View {
+    let peerAlias: String
+
+    var body: some View {
+        Label {
+            Text("End-to-end encrypted. Only you and \(peerAlias) can read this.")
+                .font(.footnote)
+                .foregroundStyle(Palette.textTertiary)
+        } icon: {
+            Image(systemName: "lock.shield")
+                .font(.footnote)
+                .foregroundStyle(Palette.accent)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, Theme.Space.xs)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Centered day marker between message groups.
+struct DateSeparator: View {
+    let message: Message
+
+    var body: some View {
+        Text(Self.formatter.string(from: Date(timeIntervalSince1970: message.ts / 1000)))
+            .font(.caption2.weight(.semibold).monospacedDigit())
+            .foregroundStyle(Palette.textTertiary)
+            .textCase(.uppercase)
+            .padding(.vertical, Theme.Space.xs)
+            .frame(maxWidth: .infinity)
+    }
+
+    static let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.doesRelativeDateFormatting = true
+        f.dateStyle = .medium
+        f.timeStyle = .none
+        return f
+    }()
+}
+
 /// One message. Outgoing: accent bubble, right. Incoming: surface bubble, left.
 /// Attachments render as images once fetched; a quiet placeholder until then.
+/// Failed outgoing messages are red with "Not sent · tap to retry" (PLAN-v5 §6.2).
 struct MessageBubble: View {
     @EnvironmentObject private var blob: BlobService
 
@@ -243,6 +302,8 @@ struct MessageBubble: View {
     let isOutgoing: Bool
     let peerAlias: String
     let peerBundle: IdentityPublicBundle?
+    /// Set on failed outgoing messages — tap the bubble to retry.
+    var onRetry: (() -> Void)? = nil
 
     var body: some View {
         // Ended calls render as centered rows, not bubbles (M6).
@@ -251,6 +312,10 @@ struct MessageBubble: View {
         } else {
             messageBubble
         }
+    }
+
+    private var isFailed: Bool {
+        isOutgoing && message.deliveryState == .failed
     }
 
     private var messageBubble: some View {
@@ -264,7 +329,7 @@ struct MessageBubble: View {
                     if isOutgoing, message.state == MessageDeliveryState.sending.rawValue,
                        let progress = blob.uploadProgress[message.id] {
                         Text(Self.uploadStatusLine(progress))
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(Palette.bubbleOutgoingText.opacity(0.85))
                     }
                     // Caption rides in the sealed payload alongside the image.
@@ -276,21 +341,27 @@ struct MessageBubble: View {
                     Text(text)
                         .textSelection(.enabled)
                 }
-                // Delivery state — quiet, always legible on outgoing bubbles.
+                // Delivery state — legible, honest (PLAN-v5 §4.1): glyph +
+                /// plain word at caption size, not a 9 pt ornament.
                 if isOutgoing, let state = message.deliveryState {
                     HStack(spacing: 3) {
                         if let icon = state.icon {
                             Image(systemName: icon)
-                                .font(.system(size: 9))
-                                .foregroundStyle(Palette.bubbleOutgoingText.opacity(0.75))
+                                .font(.caption2)
+                                .foregroundStyle(state == .failed
+                                    ? Palette.bubbleOutgoingText
+                                    : Palette.bubbleOutgoingText.opacity(0.85))
                         }
+                        Text(state == .failed ? "Not sent" : (state.label ?? ""))
+                            .font(.caption2)
+                            .foregroundStyle(Palette.bubbleOutgoingText.opacity(0.85))
                         Text(timeString)
-                            .font(.system(size: 10))
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(Palette.bubbleOutgoingText.opacity(0.75))
                     }
                 } else {
                     Text(timeString)
-                        .font(.system(size: 10))
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(Palette.textTertiary)
                 }
             }
@@ -298,8 +369,13 @@ struct MessageBubble: View {
             .padding(.vertical, Theme.Space.sm)
             .background(
                 RoundedRectangle(cornerRadius: Theme.Radius.bubble)
-                    .fill(isOutgoing ? Palette.bubbleOutgoing : Palette.surface)
+                    .fill(isFailed ? Palette.unreachable : (isOutgoing ? Palette.bubbleOutgoing : Palette.surface))
             )
+            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.bubble))
+            .onTapGesture {
+                if isFailed { onRetry?() }
+            }
+            .accessibilityHint(isFailed ? "Double-tap to retry sending" : "")
 
             if !isOutgoing { Spacer(minLength: Theme.Space.xl * 2) }
         }
