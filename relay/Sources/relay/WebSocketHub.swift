@@ -312,7 +312,14 @@ actor WebSocketHub {
             await sendError(socket, .alreadyAuthed, detail: "connection already authenticated")
 
         case .receipt, .typing:
-            await sendError(socket, .unsupportedType, detail: "receipt/typing are direct-transport-only")
+            // typing is ephemeral direct-transport-only. Routed receipts ARE
+            // relayed since PLAN-v5 §6.3 (sealed, opaque) — typing stays
+            // rejected because a queued typing indicator is meaningless.
+            if envelope.type == .receipt {
+                await route(envelope, raw: raw, senderRoutingID: senderRoutingID, socket: socket)
+            } else {
+                await sendError(socket, .unsupportedType, detail: "typing is direct-transport-only")
+            }
 
         case .ack:
             // Bare ack = inbox deletion for the fetch-then-ack pull model.
@@ -347,7 +354,7 @@ actor WebSocketHub {
                 try? await socket.send(data)
             }
 
-        case .msg, .chunk, .endpoints, .call:
+        case .msg, .chunk, .endpoints, .call, .receipt:
             await route(envelope, raw: raw, senderRoutingID: senderRoutingID, socket: socket)
         }
     }

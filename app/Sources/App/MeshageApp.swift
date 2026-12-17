@@ -1,5 +1,48 @@
 import SwiftUI
+import UIKit
 import UserNotifications
+
+/// APNs token capture + notification presentation (PLAN-v5 §6.4). Before the
+/// v5 overhaul nothing implemented `didRegisterForRemoteNotifications`, so the
+/// device token was never captured and push could not work end to end (R9).
+final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    /// Composition root, set by AppEnvironment.init.
+    static weak var environment: AppEnvironment?
+    /// The adaptor instance, set at launch — the notification-center delegate
+    /// must be a live object, not a throwaway.
+    static private(set) var current: AppDelegate?
+
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        Self.current = self
+        return true
+    }
+
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        Self.environment?.push.registerDeviceToken(deviceToken)
+    }
+
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        print("meshage-push: APNs registration failed: \(error.localizedDescription)")
+    }
+
+    /// Show banners while the app is foregrounded (the default is silent).
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound, .badge]
+    }
+
+    /// Tap → open the conversation when the push carried one (best effort).
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        let convID = response.notification.request.content.userInfo["conv"] as? String
+        guard let convID else { return }
+        await Self.environment?.openConversation(id: convID)
+    }
+}
 
 /// Composition root: database, identity, messaging, calls, push.
 @MainActor
@@ -10,6 +53,8 @@ final class AppEnvironment: ObservableObject {
     let messages: MessageService
     let calls: CallService
     let push: PushService
+    /// Tap-through navigation target (set from a notification response).
+    @Published var pendingConversationID: String?
 
     init() {
         do {
@@ -26,6 +71,12 @@ final class AppEnvironment: ObservableObject {
         push.incomingVoIPPush = { [weak self] callID in
             self?.handleVoIPPush(callID: callID)
         }
+        AppDelegate.environment = self
+    }
+
+    /// Notification tap-through: surface the conversation (RootView consumes).
+    func openConversation(id: String) async {
+        pendingConversationID = id
     }
 
     private var servicesStarted = false
@@ -86,6 +137,9 @@ final class AppEnvironment: ObservableObject {
     }
 
     func configureNotifications() {
+        if let appDelegate = AppDelegate.current {
+            UNUserNotificationCenter.current().delegate = appDelegate
+        }
         // Debug/verification hook: `-debug.noNotifications` skips the prompt.
         if ProcessInfo.processInfo.arguments.contains("-debug.noNotifications") { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
@@ -100,6 +154,7 @@ final class AppEnvironment: ObservableObject {
 
 @main
 struct MeshageApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var app = AppEnvironment()
     @Environment(\.scenePhase) private var scenePhase
 
@@ -129,10 +184,19 @@ struct MeshageApp: App {
                 if app.identity.isOnboarded { app.startServices() }
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active && app.identity.isOnboarded {
+                guard app.identity.isOnboarded else { return }
+                switch phase {
+                case .active:
                     app.startServices()
-                    // iOS killed our sockets while suspended — re-dial.
+                    // iOS killed our sockets while suspended — validate with
+                    // a ping, reconnect if dead, then drain + sync (PLAN-v5 §6.4).
                     app.messages.ensureConnected()
+                case .background:
+                    // Flush in-flight sends/acks inside a background task and
+                    // close the socket cleanly instead of leaving it half-open.
+                    app.messages.flushForBackground()
+                default:
+                    break
                 }
             }
         }

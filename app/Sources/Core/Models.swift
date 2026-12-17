@@ -179,7 +179,9 @@ struct CallLog: Codable, Equatable {
     }
 }
 
-/// Relay-path retries (PLAN §9).
+/// Relay-path retries (PLAN §9, outbox contract PLAN-v5 §6.2). Carries the
+/// sealed wire envelope so a retry resends identical bytes — same id, seq and
+/// ciphertext, which the relay dedupes by envelope id.
 struct OutboxItem: Codable, Equatable, TableRecord, FetchableRecord, MutablePersistableRecord {
     /// GRDB derives "outboxItem" from the type name; the migration creates "outbox".
     static let databaseTableName = "outbox"
@@ -189,6 +191,8 @@ struct OutboxItem: Codable, Equatable, TableRecord, FetchableRecord, MutablePers
     var attempts: Int
     var nextRetryAt: Double
     var lastError: String?
+    /// Sealed `Envelope.encoded()` bytes (nil = pre-v5 row, not resendable).
+    var envelopeData: Data?
 
     enum Columns {
         static let messageID = Column(CodingKeys.messageID)
@@ -196,6 +200,7 @@ struct OutboxItem: Codable, Equatable, TableRecord, FetchableRecord, MutablePers
         static let attempts = Column(CodingKeys.attempts)
         static let nextRetryAt = Column(CodingKeys.nextRetryAt)
         static let lastError = Column(CodingKeys.lastError)
+        static let envelopeData = Column(CodingKeys.envelopeData)
     }
 }
 

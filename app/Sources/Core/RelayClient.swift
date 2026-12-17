@@ -1,5 +1,6 @@
 import MeshCore
 import Foundation
+import Network
 import OSLog
 
 /// Connection state to a relay, surfaced in UI.
@@ -10,42 +11,82 @@ enum RelayConnectionState: Equatable {
     case failed(String)
 }
 
-/// Client for the one relay image (PLAN §7): signed registration, challenge
-/// auth over WebSocket, live push + fetch/ack inbox flow, blob store access.
+/// Events the relay connection surfaces to the messaging pipeline (main
+/// actor, serial, in frame order).
+enum RelayEvent: Sendable {
+    /// An application envelope arrived (live push or fetch stream).
+    case envelope(Envelope)
+    /// relayReceived: the envelope is durably queued — this is "sent" (§4.1).
+    case received(id: String)
+    /// relayError with a ref: a specific envelope was rejected.
+    case deliveryError(RelayErrorNotice)
+    /// relayWelcome: heartbeat cadence, server time, features.
+    case welcome(RelayWelcome)
+    case connected
+}
+
+/// Client for the one relay image (PLAN §7, reliability contract PLAN-v5 §6):
+/// signed registration, challenge auth, heartbeat + validation + path-aware
+/// infinite jittered reconnect, store-first confirmations, paginated fetch.
+///
+/// The socket lives in the `RelaySocket` actor; this class stays @MainActor so
+/// `@Published state` keeps working with the existing UI. Frames are consumed
+/// serially on the main actor — decoding is cheap; decryption and persistence
+/// run inside the async pipeline (GRDB work hops off-main by itself).
 @MainActor
 final class RelayClient: ObservableObject {
     @Published private(set) var state: RelayConnectionState = .idle
+    /// The relay's welcome frame, when it speaks v5 (nil from old relays).
+    private(set) var welcome: RelayWelcome?
 
-    private var task: URLSessionWebSocketTask?
-    private var session: URLSession?
-    private var receiveLoop: Task<Void, Never>?
-    private let relayURL: URL
+    /// Event sink — set by MessageService.
+    var onEvent: (@MainActor (RelayEvent) -> Void)?
+
     /// Relay identity key fingerprint pinned on first contact (TOFU); verified
     /// on every subsequent connect via the signed challenge envelope.
     var relayFingerprint: Data?
 
-    /// Deliver inbound envelopes to the app pipeline.
-    private let onEnvelope: @MainActor (Envelope) -> Void
+    private let relayURL: URL
     private let keystore: @MainActor () -> SecKeyKeystore
+    private let socket = RelaySocket()
 
-    init(url: URL, keystore: @escaping @MainActor () -> SecKeyKeystore, onEnvelope: @escaping @MainActor (Envelope) -> Void) {
+    private var sessionTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var reconnectAttempts = 0
+    /// Set by manual `disconnect()`/`suspend()` — suppresses auto-reconnect.
+    private var suspended = false
+    private var pathSatisfied = true
+    private let pathMonitor = NWPathMonitor()
+    private let pathQueue = DispatchQueue(label: "app.meshage.path")
+
+    static let fetchPageSize = 100
+    static let heartbeatIntervalSeconds: UInt64 = 30
+    static let heartbeatTimeoutSeconds: UInt64 = 10
+
+    init(url: URL, keystore: @escaping @MainActor () -> SecKeyKeystore) {
         self.relayURL = url
         self.keystore = keystore
-        self.onEnvelope = onEnvelope
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied || path.status == .requiresConnection
+            Task { @MainActor [weak self] in
+                self?.pathDidChange(satisfied: satisfied)
+            }
+        }
+        pathMonitor.start(queue: pathQueue)
+    }
+
+    deinit {
+        pathMonitor.cancel()
     }
 
     // MARK: Connection lifecycle
 
-    /// Auto-reconnect bookkeeping. iOS suspends backgrounded apps within
-    /// seconds and kills the socket — without a retry the app stays offline
-    /// until manually relaunched (observed live: phones "sending" into a dead
-    /// socket). Manual `disconnect()` cancels any pending retry.
-    private var reconnectTask: Task<Void, Never>?
-    private var reconnectAttempts = 0
-
     func connect() {
         guard state != .connected, state != .connecting else { return }
         reconnectTask?.cancel()
+        reconnectTask = nil
+        suspended = false
         state = .connecting
 
         var components = URLComponents(url: relayURL, resolvingAgainstBaseURL: false)!
@@ -55,117 +96,190 @@ final class RelayClient: ObservableObject {
             state = .failed("bad relay URL")
             return
         }
-
-        let session = URLSession(configuration: .ephemeral)
-        self.session = session
-        let task = session.webSocketTask(with: wsURL)
-        self.task = task
-        task.resume()
-
-        receiveLoop = Task { [weak self] in
-            await self?.authenticateThenPump()
+        sessionTask?.cancel()
+        sessionTask = Task { [weak self] in
+            await self?.runSession(url: wsURL)
         }
     }
 
+    /// Manual disconnect / background suspend: clean close, no auto-reconnect.
     func disconnect() {
+        suspended = true
         reconnectTask?.cancel()
         reconnectTask = nil
-        receiveLoop?.cancel()
-        receiveLoop = nil
-        task?.cancel(with: .normalClosure, reason: nil)
-        task = nil
+        sessionTask?.cancel()
+        sessionTask = nil
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        Task { await socket.close() }
         state = .idle
     }
 
-    /// Schedule bounded auto-reconnect after an unexpected drop (not after a
-    /// manual disconnect). Backoff 2s, 4s, 8s, 16s, then gives up until the
-    /// next foreground (`MessageService.ensureConnected`).
-    private func scheduleReconnect() {
-        guard reconnectAttempts < 5 else {
-            print("meshage-relay: giving up auto-reconnect until next foreground")
-            return
-        }
-        let delay = Int(pow(2.0, Double(reconnectAttempts))) * 2
-        reconnectAttempts += 1
-        reconnectTask?.cancel()
-        reconnectTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled else { return }
-            print("meshage-relay: auto-reconnect attempt \(self?.reconnectAttempts ?? 0)")
-            self?.connect()
+    /// Foreground / path-change validation (PLAN-v5 §6.1): never trust cached
+    /// `.connected` — a ping with a deadline decides.
+    func validateAndReconnect() async {
+        guard !suspended else { return }
+        switch state {
+        case .connected:
+            do {
+                try await socket.ping(timeout: .seconds(5))
+            } catch {
+                Logger(subsystem: "app.meshage", category: "relay")
+                    .info("socket failed liveness check — recycling (\(String(describing: error), privacy: .public))")
+                connectionFailed(error)
+            }
+        case .idle, .failed:
+            connect()
+        case .connecting:
+            break
         }
     }
 
-    private func authenticateThenPump() async {
-        guard let task else { return }
+    /// Auto-reconnect bookkeeping. iOS suspends backgrounded apps within
+    /// seconds and kills the socket; reconnects never give up (full jitter,
+    /// capped exponential), pausing while the network path is unsatisfied.
+    private func scheduleReconnect() {
+        reconnectAttempts += 1
+        let exponential = min(60.0, pow(2.0, Double(min(reconnectAttempts, 6))))
+        let delay = Double.random(in: 0..<exponential) // full jitter (AWS study)
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, !Task.isCancelled else { return }
+            while !self.pathSatisfied && !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+            }
+            guard !Task.isCancelled else { return }
+            Logger(subsystem: "app.meshage", category: "relay")
+                .debug("reconnect attempt \(self.reconnectAttempts) after \(delay, privacy: .public)s")
+            self.connect()
+        }
+    }
+
+    private func pathDidChange(satisfied: Bool) {
+        pathSatisfied = satisfied
+        guard satisfied, !suspended else { return }
+        switch state {
+        case .connected:
+            // Path changed under a live socket (Wi-Fi ↔ cellular): validate.
+            Task { await validateAndReconnect() }
+        case .failed, .idle:
+            // Fresh path — dial immediately, forget past failures.
+            reconnectAttempts = 0
+            reconnectTask?.cancel()
+            connect()
+        case .connecting:
+            break
+        }
+    }
+
+    // MARK: Session
+
+    /// Challenge → signed hello → fetch → pump, all on one socket.
+    private func runSession(url: URL) async {
+        await socket.open(url)
         do {
-            // 1. Relay challenge: hello envelope with nonce body (PLAN §7 —
-            //    unsigned; the relay proves nothing yet and the client pins no
-            //    relay identity in v1 — see relayFingerprint note below).
-            let challenge = try await receiveOnce(task)
-            print("meshage-relay: challenge received type=\(challenge.type.rawValue)")
+            // 1. Relay challenge: hello envelope with nonce body (PLAN §7).
+            let challengeData = try await socket.receiveOnce()
+            let challenge = try Envelope.decode(challengeData)
             guard challenge.type == .hello, let nonce = challenge.body else {
                 throw MeshCoreError.invalidEnvelope("relay challenge malformed")
             }
-            // The challenge carries no sender bundle on the wire, so the TOFU
-            // relay pin (`relayFingerprint`) cannot be established from it in
-            // v1; pinning requires the relay to sign its challenge (future
-            // protocol extension).
 
             // 2. Reply: echo nonce, signed by us.
             let ks = keystore()
             var reply = Envelope(type: .hello, sender: ks.publicBundle.base64, body: nonce)
             try reply.sign(with: ks)
-            try await sendEnvelope(reply)
-            print("meshage-relay: signed hello sent")
+            try await socket.send(reply.encoded())
 
             state = .connected
             reconnectAttempts = 0
+            onEvent?(.connected)
 
-            // 3. Pull the inbox, then live-pump forever.
-            try await fetch()
-            print("meshage-relay: connected and pumping")
+            // 3. Pull the inbox (paginated v5 fetch; the relay streams page +
+            //    fetched(remaining) and this client pages through).
+            try await fetchPage()
 
+            // 4. Heartbeat: app-level ping/pong every interval with a hard
+            //    deadline. Failure tears the session down → backoff reconnect.
+            startHeartbeat()
+
+            // 5. Live pump.
             while !Task.isCancelled {
-                do {
-                    let env = try await receiveOnce(task)
-                    handleRelayFrame(env)
-                } catch is DecodingError {
-                    // Relay error frames (`{"relayError":...}`) are valid JSON
-                    // but not envelopes — log and keep the connection alive
-                    // instead of tearing it down (they carry per-request errors).
-                    print("meshage-relay: non-envelope frame (relay error?) — tolerated")
-                    continue
-                }
+                let data = try await socket.receiveOnce()
+                consumeFrame(data)
             }
         } catch {
-            print("meshage-relay: connection failed: \(error)")
-            state = .failed(error.localizedDescription)
-            // Unexpected drop (socket killed by iOS suspension, relay restart,
-            // auth rejection): tear the socket down WITHOUT cancelling pending
-            // reconnects, then retry with backoff. `self.` — the local `task`
-            // shadow above is the captured connection, not the property.
-            self.receiveLoop = nil
-            self.task?.cancel(with: .normalClosure, reason: nil)
-            self.task = nil
-            self.session?.invalidateAndCancel()
-            self.session = nil
-            scheduleReconnect()
+            connectionFailed(error)
         }
     }
 
-    private func handleRelayFrame(_ env: Envelope) {
-        switch env.type {
-        case .msg, .chunk, .endpoints, .receipt:
-            onEnvelope(env)
-            // Ack after delivery — the pipeline persists before acking? The
-            // pipeline is sync here; ack optimistically (relay-side retry window
-            // is bounded by TTL, and the app persists inside onEnvelope).
-            Task { try? await sendEnvelope(Envelope(type: .ack, id: env.id)) }
-        case let other:
-            // Relay error frames arrive as plain JSON {"relayError":...} which
-            // won't decode as Envelope — those surface in receiveOnce as errors.
-            _ = other
+    private func startHeartbeat() {
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(Self.heartbeatIntervalSeconds))
+                guard let self, !Task.isCancelled, await self.socket.isOpen else { return }
+                do {
+                    try await self.socket.ping(timeout: .seconds(Self.heartbeatTimeoutSeconds))
+                } catch {
+                    Logger(subsystem: "app.meshage", category: "relay")
+                        .info("heartbeat failed — recycling socket")
+                    self.connectionFailed(error)
+                    return
+                }
+            }
+        }
+    }
+
+    private func connectionFailed(_ error: Error) {
+        guard !suspended else { return }
+        Logger(subsystem: "app.meshage", category: "relay")
+            .info("connection failed: \(String(describing: error), privacy: .public)")
+        state = .failed("reconnecting…")
+        sessionTask = nil
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        Task { await socket.close() }
+        scheduleReconnect()
+    }
+
+    /// One inbound wire frame: an envelope, a relay control frame, or noise.
+    /// Called serially from the pump.
+    private func consumeFrame(_ data: Data) {
+        if let envelope = try? Envelope.decode(data) {
+            onEvent?(.envelope(envelope))
+            return
+        }
+        guard let frame = try? RelayFrame.decode(data) else {
+            Logger(subsystem: "app.meshage", category: "relay")
+                .debug("undecodable frame tolerated (\(data.count) bytes)")
+            return
+        }
+        switch frame {
+        case let .received(id):
+            onEvent?(.received(id: id))
+        case let .error(notice):
+            onEvent?(.deliveryError(notice))
+        case let .welcome(w):
+            welcome = w
+            onEvent?(.welcome(w))
+        case let .notify(pending):
+            // Mail is waiting (e.g. a live push failed on the relay side).
+            if pending > 0 {
+                Task { try? await fetchPage() }
+            }
+        case let .fetched(remaining):
+            // Page through a large backlog.
+            if remaining > 0 {
+                Task { try? await fetchPage() }
+            }
+        case .ping:
+            Task { try? await socket.send(RelayFrame.pong.encoded()) }
+        case .pong:
+            break
+        case .ack, .fetch, .pushToken:
+            break // server-bound frames echoed back — ignore
         }
     }
 
@@ -194,21 +308,30 @@ final class RelayClient: ObservableObject {
         _ = data
     }
 
-    /// Pull the inbox: server streams queued envelopes then a "done" sentinel.
-    func fetch() async throws {
-        try await sendEnvelope(Envelope(type: .fetch))
+    /// Paginated inbox pull (PLAN-v5 §4.3): the relay streams up to
+    /// `fetchPageSize` envelopes then `fetched(remaining)`, which loops here.
+    func fetchPage() async throws {
+        try await socket.send(RelayFrame.fetch(RelayFetchRequest(limit: Self.fetchPageSize)).encoded())
     }
 
+    /// Legacy single-frame send (envelope on the wire).
     func sendEnvelope(_ env: Envelope) async throws {
-        guard let task else { throw MeshCoreError.transportClosed }
-        let data = try env.encoded()
-        try await task.send(.string(String(data: data, encoding: .utf8) ?? ""))
+        try await socket.send(env.encoded())
     }
 
     /// Send an E2E envelope to a contact via the relay (fallback path).
     func route(_ env: Envelope) async throws {
         try await sendEnvelope(env)
     }
+
+    /// Ack queued envelopes after persisting them (PLAN-v5 §4.2) — never
+    /// before; an unacked envelope is redelivered by the next fetch.
+    func sendRelayAck(_ ids: [String]) async throws {
+        guard !ids.isEmpty else { return }
+        try await socket.send(RelayFrame.ack(ids: ids).encoded())
+    }
+
+    // MARK: Blobs
 
     /// Dedicated session for blob uploads — the delegate reports send progress
     /// (plain `data(for:)` has no upload progress).
@@ -284,25 +407,6 @@ final class RelayClient: ObservableObject {
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
             lock.withLock { handlers.removeValue(forKey: task.originalRequest?.url ?? URL(fileURLWithPath: "/")) }
-        }
-    }
-
-    private func receiveOnce(_ task: URLSessionWebSocketTask) async throws -> Envelope {
-        let message: URLSessionWebSocketTask.Message = try await withCheckedThrowingContinuation { cont in
-            task.receive { result in
-                switch result {
-                case let .success(message): cont.resume(returning: message)
-                case let .failure(error): cont.resume(throwing: error)
-                }
-            }
-        }
-        switch message {
-        case let .string(text):
-            return try Envelope.decode(Data(text.utf8))
-        case let .data(data):
-            return try Envelope.decode(data)
-        @unknown default:
-            throw MeshCoreError.transportClosed
         }
     }
 }

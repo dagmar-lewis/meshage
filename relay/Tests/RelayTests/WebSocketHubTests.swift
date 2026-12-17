@@ -230,25 +230,30 @@ import Testing
         #expect(await bobSocket.frameCount == 1)
     }
 
-    @Test func unsupportedTypesRejected() async throws {
+    @Test func typingAndRoutedAcksRejectedReceiptsRouted() async throws {
         let services = makeServices()
         let alice = SoftwareIdentityKeystore()
+        let bob = SoftwareIdentityKeystore()
         let socket = try await auth(services.hub, alice)
 
-        // typing / receipt are direct-transport-only (PLAN §5).
+        // typing is direct-transport-only (PLAN §5).
         await services.hub.handleFrame(try TestSupport.signedEnvelope(from: alice, type: .typing).encoded(), from: socket)
-        await services.hub.handleFrame(try TestSupport.signedEnvelope(from: alice, type: .receipt).encoded(), from: socket)
-        // A routed ack (with `to`) is also direct-transport-only.
-        let bob = SoftwareIdentityKeystore()
-        await services.hub.handleFrame(try TestSupport.signedEnvelope(from: alice, type: .ack, to: bob.publicBundle).encoded(), from: socket)
+        let typingErr = try TestSupport.relayError(from: await socket.frames[1])
+        #expect(typingErr.code == "unsupported-type")
 
-        #expect(await socket.frameCount == 4)
-        let first = try TestSupport.relayError(from: await socket.frames[1])
-        let second = try TestSupport.relayError(from: await socket.frames[2])
-        let third = try TestSupport.relayError(from: await socket.frames[3])
-        #expect(first.code == "unsupported-type")
-        #expect(second.code == "unsupported-type")
-        #expect(third.code == "unsupported-type")
+        // Routed acks (with `to`) are also direct-transport-only.
+        await services.hub.handleFrame(try TestSupport.signedEnvelope(from: alice, type: .ack, to: bob.publicBundle).encoded(), from: socket)
+        let ackErr = try TestSupport.relayError(from: await socket.frames[2])
+        #expect(ackErr.code == "unsupported-type")
+
+        // Sealed receipts ARE routed since PLAN-v5 §6.3 (opaque to the relay);
+        // offline recipient → queued + confirmed like any envelope.
+        let receipt = try TestSupport.signedEnvelope(from: alice, type: .receipt, to: bob.publicBundle, body: Data("sealed".utf8))
+        await services.hub.handleFrame(try receipt.encoded(), from: socket)
+        #expect(await socket.waitForFrames(4))
+        #expect(try RelayFrame.decode(await socket.frames[3]) == .received(id: receipt.id))
+        let bobRoutingID = Fingerprint.routingID(for: bob.publicBundle)
+        #expect(await services.inbox.count(routingID: bobRoutingID) == 1)
     }
 
     @Test func unsignedRoutedMessageDropped() async throws {

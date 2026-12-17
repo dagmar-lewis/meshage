@@ -220,7 +220,9 @@ final class ChatStore: ObservableObject {
     /// Commit an outgoing message, optionally replacing a placeholder row that
     /// was shown optimistically while the attachment uploaded (single write —
     /// observers see placeholder → real swap atomically, no flicker).
-    func commitOutgoing(convID: String, message: Message, seq: Int, nextChain: String, replacingPlaceholder placeholderID: String?) {
+    /// `envelopeData` (sealed wire bytes) rides in the SAME transaction so the
+    /// outbox retry can resend identical bytes (PLAN-v5 §6.2).
+    func commitOutgoing(convID: String, message: Message, seq: Int, nextChain: String, replacingPlaceholder placeholderID: String?, envelopeData: Data? = nil) {
         do {
             try database.dbWriter.write { db in
                 guard var conv = try Conversation.fetchOne(db, key: convID) else { return }
@@ -235,7 +237,8 @@ final class ChatStore: ObservableObject {
                     conv: convID,
                     attempts: 0,
                     nextRetryAt: 0,
-                    lastError: nil
+                    lastError: nil,
+                    envelopeData: envelopeData
                 )
                 try outbox.save(db)
                 if let placeholderID {

@@ -93,6 +93,15 @@ final class AppDatabase: Sendable {
             }
         }
 
+        // v5 overhaul: the outbox stores the sealed wire envelope so a retry
+        // resends identical bytes (same id/seq/ciphertext — idempotent on the
+        // relay, PLAN-v5 §6.2).
+        migrator.registerMigration("v3") { db in
+            try db.alter(table: "outbox") { t in
+                t.add(column: "envelopeData", .blob)
+            }
+        }
+
         return migrator
     }
 }

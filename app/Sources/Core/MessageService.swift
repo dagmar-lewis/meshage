@@ -3,6 +3,7 @@ import Combine
 import CryptoKit
 import Foundation
 import OSLog
+import UIKit
 
 /// A live, authenticated direct session to one contact.
 struct DirectSession {
@@ -11,9 +12,17 @@ struct DirectSession {
     let receiveLoop: Task<Void, Never>
 }
 
-/// The app's messaging orchestrator (PLAN §3–§6, §9):
-/// send = seal → sign → direct-first (last-good, race) → relay fallback;
-/// receive = verify → dedupe → seq classify → decrypt → persist → ack/receipt.
+/// The app's messaging orchestrator (PLAN §3–§6, §9; delivery contract
+/// PLAN-v5 §4/§6):
+///
+/// **Send** = seal → sign → persist (message + sealed outbox bytes, one
+/// transaction) → direct-first, relay fallback. "Sent" is set by a peer ack on
+/// a direct link or by `relayReceived` from the relay — never by the socket
+/// write. The outbox drain retries forever (full jitter) and resends identical
+/// bytes, which the relay dedupes by envelope id.
+///
+/// **Receive** = verify → dedupe → seq classify (with a bounded gap stash so
+/// late messages still decrypt) → decrypt → persist → **then** ack / receipt.
 @MainActor
 final class MessageService: ObservableObject {
     let store: ChatStore
@@ -33,9 +42,24 @@ final class MessageService: ObservableObject {
     private let connector = WSDialer()
     private var subscriptions = Set<AnyCancellable>()
     private var typingTimers: [String: Task<Void, Never>] = [:]
+    /// Relay events from the socket pump, consumed serially to keep frame order.
+    private var relayEvents: AsyncStream<RelayEvent>.Continuation?
+    private var relayEventTask: Task<Void, Never>?
 
     /// Dial bookkeeping — what worked, per contact (PLAN §3 last-good).
     private var lastGood: [String: Endpoint] = [:]
+
+    // MARK: Outbox state (PLAN-v5 §6.2)
+
+    private var isDraining = false
+    private var drainAgain = false
+    /// Messages handed to the relay, awaiting relayReceived / deliveryError.
+    private var inFlight: Set<String> = []
+    /// Chain keys for skipped seq positions per conversation, so a late
+    /// message inside a short gap still decrypts (hash ratchet is
+    /// forward-only, PLAN-v5 §6.3). Bounded per conversation.
+    private var pendingChains: [String: [Int: Data]] = [:]
+    private let maxStashedChains = 64
 
     private var myRoutingID: String { identity.routingID }
 
@@ -43,6 +67,11 @@ final class MessageService: ObservableObject {
         self.store = store
         self.identity = identity
         self.blob = BlobService(store: store, identity: identity)
+    }
+
+    deinit {
+        relayEvents?.finish()
+        relayEventTask?.cancel()
     }
 
     /// SHA-256 bridge (CryptoKit on Apple; avoids importing Crypto at call sites).
@@ -61,12 +90,7 @@ final class MessageService: ObservableObject {
 
     func startRelay() {
         guard let urlString = store.setting("relay.url"), let url = URL(string: urlString) else { return }
-        let client = RelayClient(
-            url: url,
-            keystore: { [identity] in identity.keystore }
-        ) { [weak self] envelope in
-            Task { await self?.handleIncoming(envelope, via: .relay) }
-        }
+        let client = RelayClient(url: url, keystore: { [identity] in identity.keystore })
         relayClient = client
         blob.relay = client
         client.$state
@@ -75,23 +99,53 @@ final class MessageService: ObservableObject {
                 self?.relayState = state
             }
             .store(in: &subscriptions)
+        // Serial event pipe: the socket pump yields, one task consumes in
+        // order — envelopes, confirmations and errors are processed in the
+        // exact frame order they arrived (PLAN-v5 §6.1).
+        let (stream, continuation) = AsyncStream<RelayEvent>.makeStream(bufferingPolicy: .unbounded)
+        relayEvents = continuation
+        client.onEvent = { [continuation] event in
+            continuation.yield(event)
+        }
+        relayEventTask?.cancel()
+        relayEventTask = Task { [weak self] in
+            for await event in stream {
+                guard let self else { break }
+                await self.handleRelayEvent(event)
+            }
+        }
         client.connect()
         Task { try? await client.register() }
     }
 
-    /// Called on foregrounding (`scenePhase == .active`): iOS kills sockets
-    /// when an app is suspended, and without this the app stayed offline
-    /// until manually relaunched. If a relay is configured but not live,
-    /// reconnect now — `RelayClient` also auto-retries with backoff.
+    /// Called on foregrounding (`scenePhase == .active`) and on network-path
+    /// changes (PLAN-v5 §6.1): validate the cached socket with a ping (never
+    /// trust `.connected`), reconnect if needed, then drain + sync.
     func ensureConnected() {
         guard store.setting("relay.url") != nil else { return }
         guard let relay = relayClient else {
             startRelay()
             return
         }
-        if relayState != .connected && relayState != .connecting {
-            print("meshage-relay: foreground reconnect (\(relayState))")
-            relay.connect()
+        Task {
+            await relay.validateAndReconnect()
+            await drainOutbox()
+        }
+    }
+
+    /// `.background` (PLAN-v5 §6.4): finish in-flight sends/acks inside a
+    /// background task, then close the socket cleanly instead of leaving a
+    /// half-open connection for the relay to age out.
+    func flushForBackground() {
+        guard let relay = relayClient, relayState != .idle else { return }
+        let bgTask = UIApplication.shared.beginBackgroundTask(withName: "meshage-flush")
+        Task { @MainActor [weak self] in
+            await self?.drainOutbox()
+            try? await Task.sleep(for: .milliseconds(800)) // let acks/receipts flush
+            relay.disconnect()
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+            }
         }
     }
 
@@ -111,6 +165,60 @@ final class MessageService: ObservableObject {
                 fingerprintHex: identity.fingerprint.hexString
             )
         }
+    }
+
+    // MARK: Relay events
+
+    private func handleRelayEvent(_ event: RelayEvent) async {
+        switch event {
+        case let .envelope(envelope):
+            await handleIncoming(envelope, via: .relay)
+        case let .received(id):
+            // relayReceived = durably queued — this is "sent" (PLAN-v5 §4.1).
+            store.markMessageState(messageID: id, state: .sent)
+            store.clearOutbox(messageID: id)
+            inFlight.remove(id)
+        case let .deliveryError(notice):
+            handleDeliveryError(notice)
+        case let .welcome(welcome):
+            // Heartbeat cadence and features are consumed by RelayClient; the
+            // server timestamp matters for call staleness (used in P2).
+            _ = welcome
+        case .connected:
+            await drainOutbox()
+        }
+    }
+
+    /// A relay error tied to one of OUR envelopes (`ref`): retryable codes go
+    /// back to the outbox with the advised delay; anything else is a hard
+    /// failure the user can tap to retry (PLAN-v5 §6.2).
+    private func handleDeliveryError(_ notice: RelayErrorNotice) {
+        guard let ref = notice.ref else { return } // connection-level — the client handles those
+        if notice.isRetryable {
+            let delay = Double(notice.retryAfterMs ?? 30_000) / 1000.0
+            store.updateOutbox(
+                messageID: ref,
+                attempts: retryAttempts(messageID: ref),
+                nextRetryAt: Date().timeIntervalSince1970 + delay,
+                error: notice.detail ?? notice.code
+            )
+            inFlight.remove(ref)
+        } else {
+            store.markMessageState(messageID: ref, state: .failed)
+            store.clearOutbox(messageID: ref)
+            inFlight.remove(ref)
+            Haptics.error()
+        }
+    }
+
+    private func retryAttempts(messageID: String) -> Int {
+        store.pendingOutbox().first(where: { $0.messageID == messageID })?.attempts ?? 0
+    }
+
+    /// Full-jitter capped exponential (AWS study; PLAN-v5 §6.1), 1 s–60 s.
+    private func retryDelay(attempts: Int) -> Double {
+        let exponential = min(60.0, pow(2.0, Double(min(max(attempts, 1), 6))))
+        return Double.random(in: 1..<exponential)
     }
 
     // MARK: Send
@@ -219,6 +327,7 @@ final class MessageService: ObservableObject {
             body: body
         )
         try? envelope.sign(with: identity.keystore)
+        let envelopeBytes = try? envelope.encoded()
 
         let message = Message(
             id: envelope.id,
@@ -234,15 +343,19 @@ final class MessageService: ObservableObject {
             state: MessageDeliveryState.sending.rawValue,
             receivedAt: Date().timeIntervalSince1970
         )
+        // 3. Persist message + sealed outbox bytes in ONE transaction — a
+        //    retry can now resend identical bytes even after a crash
+        //    (PLAN-v5 §6.2).
         store.commitOutgoing(
             convID: convID, message: message, seq: seq,
             nextChain: chainKey.base64EncodedString(), // store the key we used
-            replacingPlaceholder: placeholderID
+            replacingPlaceholder: placeholderID,
+            envelopeData: envelopeBytes
         )
 
-        // 3. Direct first, relay fallback (PLAN §3 dialer strategy).
+        // 4. Direct first, relay fallback (PLAN §3 dialer strategy).
         Haptics.messageSent()
-        let via = await sendDirect(envelope, contact: contact)
+        let via = await sendDirect(envelope, contact: contact, waitAck: true)
         if let endpoint = via {
             store.markMessageState(messageID: message.id, state: .sent)
             store.recordLastGood(routingID: contact.routingID, endpoint: endpoint)
@@ -250,25 +363,26 @@ final class MessageService: ObservableObject {
             store.clearOutbox(messageID: message.id)
         } else {
             reachability[contact.routingID] = .relayed
-            await sendViaRelay(envelope, messageID: message.id, contact: contact)
+            await sendViaRelay(envelope)
         }
     }
 
     /// Dial, handshake, send; keep the session alive for the receive loop.
-    /// Returns the endpoint that worked, or nil.
-    private func sendDirect(_ envelope: Envelope, contact: Contact) async -> Endpoint? {
+    /// Returns the endpoint that worked, or nil. `waitAck: false` for control
+    /// traffic (call signals, receipts) that has no direct-ack semantics —
+    /// waiting 8 s on a confirmation that can never arrive delayed every
+    /// hang-up by 8 s (PLAN-v5 root cause C2).
+    private func sendDirect(_ envelope: Envelope, contact: Contact, waitAck: Bool) async -> Endpoint? {
         guard let peerBundle = contact.identity, let fp = peerBundle.fingerprint else {
-            print("meshage-send: no peer fingerprint for \(contact.alias)")
+            Logger(subsystem: "app.meshage", category: "send")
+                .debug("no peer fingerprint for \(contact.alias, privacy: .public)")
             return nil
         }
         let candidates = DialerPlan.candidates(
             contactEndpoints: contact.endpoints,
             lastGood: contact.lastGood
         )
-        guard !candidates.isEmpty else {
-            print("meshage-send: no candidate endpoints for \(contact.alias)")
-            return nil
-        }
+        guard !candidates.isEmpty else { return nil }
 
         let plan = DialerPlan(
             firstTimeout: .seconds(3),
@@ -288,17 +402,18 @@ final class MessageService: ObservableObject {
 
             let peer = PeerSession(transport: transport, expectedFingerprint: fp)
             _ = try await peer.handshakeDialer(myBundle: identity.bundle, keystore: identity.keystore)
-            print("meshage-send: direct handshake ok via \(workingEndpoint?.displayString ?? "?")")
 
             registerDirectSession(routingID: contact.routingID, transport: transport)
 
             try await transport.send(envelope)
-            print("meshage-send: envelope \(envelope.id) sent directly, waiting for ack")
-            await awaitDirectAck(envelope.id)
+            if waitAck {
+                await awaitDirectAck(envelope.id)
+            }
             if let workingEndpoint { lastGood[contact.routingID] = workingEndpoint }
             return workingEndpoint
         } catch {
-            print("meshage-send: direct path failed: \(error)")
+            Logger(subsystem: "app.meshage", category: "send")
+                .debug("direct path failed: \(String(describing: error), privacy: .public)")
             return nil
         }
     }
@@ -315,29 +430,95 @@ final class MessageService: ObservableObject {
         }
     }
 
-    private func sendViaRelay(_ envelope: Envelope, messageID: String, contact: Contact) async {
+    /// Hand the sealed envelope to the relay. Confirmation arrives later as
+    /// `relayReceived`; the message STAYS in the outbox until then, so a lost
+    /// frame or a dead relay is retried, never silently "sent" (PLAN-v5 §4.1).
+    private func sendViaRelay(_ envelope: Envelope) async {
         guard let relay = relayClient else {
-            print("meshage-send: no relay client configured")
-            store.markMessageState(messageID: messageID, state: .failed)
-            Haptics.error()
+            Logger(subsystem: "app.meshage", category: "send")
+                .info("no relay configured — message queued in the outbox")
             return
         }
-        if relayState != .connected {
-            relay.connect()
-            for _ in 0..<20 {
-                if relayState == .connected { break }
-                try? await Task.sleep(for: .milliseconds(250))
-            }
+        guard relayState == .connected else {
+            relay.connect() // .connected event drains the outbox
+            return
         }
         do {
-            print("meshage-send: routing \(envelope.id) via relay")
             try await relay.route(envelope)
-            store.markMessageState(messageID: messageID, state: .sent)
-            store.clearOutbox(messageID: messageID)
+            inFlight.insert(envelope.id)
         } catch {
-            print("meshage-send: relay fallback failed: \(error)")
-            store.markMessageState(messageID: messageID, state: .failed)
-            Haptics.error()
+            // Transient write failure: schedule an outbox retry.
+            store.updateOutbox(
+                messageID: envelope.id,
+                attempts: 1,
+                nextRetryAt: Date().timeIntervalSince1970 + retryDelay(attempts: 1),
+                error: error.localizedDescription
+            )
+        }
+    }
+
+    // MARK: Outbox drain (PLAN-v5 §6.2)
+
+    /// Retry everything queued. Triggered by send, relay connect, foreground.
+    /// Sends per conversation in seq order (outbox is nextRetryAt-ordered);
+    /// relay-first for backlog, direct fast-path when a dial succeeds.
+    func drainOutbox() async {
+        guard !isDraining else {
+            drainAgain = true
+            return
+        }
+        isDraining = true
+        defer {
+            isDraining = false
+            if drainAgain {
+                drainAgain = false
+                Task { await self.drainOutbox() }
+            }
+        }
+        let items = store.pendingOutbox(now: Date().timeIntervalSince1970)
+        for item in items {
+            guard !inFlight.contains(item.messageID) else { continue }
+            guard let data = item.envelopeData, let envelope = try? Envelope.decode(data) else {
+                // Pre-v5 row without sealed bytes — not resendable.
+                store.clearOutbox(messageID: item.messageID)
+                continue
+            }
+            guard let conv = store.conversation(id: item.conv),
+                  let contact = store.contact(routingID: conv.peerRoutingID),
+                  !contact.isBlocked else {
+                store.clearOutbox(messageID: item.messageID)
+                continue
+            }
+
+            inFlight.insert(item.messageID)
+            let via = await sendDirect(envelope, contact: contact, waitAck: true)
+            if let endpoint = via {
+                store.markMessageState(messageID: item.messageID, state: .sent)
+                store.recordLastGood(routingID: contact.routingID, endpoint: endpoint)
+                reachability[contact.routingID] = .direct(endpoint.kind)
+                store.clearOutbox(messageID: item.messageID)
+                inFlight.remove(item.messageID)
+                continue
+            }
+
+            guard relayState == .connected, let relay = relayClient else {
+                inFlight.remove(item.messageID)
+                break // wait for the .connected event instead of churning
+            }
+            do {
+                try await relay.route(envelope)
+                // Stays in outbox + inFlight until relayReceived / error.
+            } catch {
+                inFlight.remove(item.messageID)
+                let attempts = item.attempts + 1
+                store.updateOutbox(
+                    messageID: item.messageID,
+                    attempts: attempts,
+                    nextRetryAt: Date().timeIntervalSince1970 + retryDelay(attempts: attempts),
+                    error: error.localizedDescription
+                )
+                break // relay write failed — back off, don't hammer
+            }
         }
     }
 
@@ -387,13 +568,26 @@ final class MessageService: ObservableObject {
 
         switch envelope.type {
         case .msg, .endpoints:
-            await handleContentEnvelope(envelope, senderBundle: senderBundle, senderRoutingID: senderRoutingID, contact: contact, via: via)
+            let handled = await handleContentEnvelope(envelope, senderBundle: senderBundle, senderRoutingID: senderRoutingID, contact: contact, via: via)
+            // 3. Ack only after the local commit decision is made — an
+            //    unacked envelope is redelivered by the next fetch, a
+            //    prematurely acked one is gone forever (PLAN-v5 §4.2/R8).
+            if handled {
+                switch via {
+                case .relay:
+                    try? await relayClient?.sendRelayAck([envelope.id])
+                case let .direct(routingID):
+                    if let transport = directSessions[routingID]?.transport {
+                        try? await transport.send(Envelope(type: .ack, id: envelope.id))
+                    }
+                }
+            }
         case .call:
             await handleCallEnvelope(envelope, senderBundle: senderBundle, senderRoutingID: senderRoutingID)
         case .ack:
             store.markMessageState(messageID: envelope.id, state: .sent)
         case .receipt:
-            handleReceipt(envelope)
+            await handleReceiptEnvelope(envelope, senderBundle: senderBundle, senderRoutingID: senderRoutingID)
         case .typing:
             showTyping(senderRoutingID)
         case .chunk:
@@ -411,25 +605,32 @@ final class MessageService: ObservableObject {
     private func handleCallEnvelope(_ envelope: Envelope, senderBundle: IdentityPublicBundle, senderRoutingID: String) async {
         guard let body = envelope.body else { return }
         guard let signal = try? identity.keystore.openCallSignal(body) else {
-            print("meshage-call: undecryptable call signal from \(senderRoutingID.prefix(8)) — dropped")
+            Logger(subsystem: "app.meshage", category: "call")
+                .info("undecryptable call signal from \(senderRoutingID.prefix(8), privacy: .public) — dropped")
             return
         }
         await calls?.handleIncomingSignal(signal, senderBundle: senderBundle, senderRoutingID: senderRoutingID)
     }
 
-    /// Deliver one call-signaling envelope: direct-first (reusing the message
-    /// dialer, which keeps the live session registered for follow-up signals),
-    /// relay fallback. No ack wait, no outbox, no message-row state — call
-    /// signals are ephemeral (M6).
+    /// Deliver one call-signaling envelope: the hot relay socket FIRST —
+    /// signaling is latency-sensitive and the old direct-first dial (3 s +
+    /// 8 s timeouts) delayed every offer and hang-up by up to 11 s when peers
+    /// were apart (PLAN-v5 root cause C1). An already-open direct session is
+    /// used opportunistically. No ack wait; the relay confirms like any
+    /// envelope, and call signals have no outbox row (ephemeral, M6).
     func deliverCallEnvelope(_ envelope: Envelope, contact: Contact) async {
-        if await sendDirect(envelope, contact: contact) != nil { return }
+        if directSessions[contact.routingID] != nil,
+           await sendDirect(envelope, contact: contact, waitAck: false) != nil {
+            return
+        }
         guard let relay = relayClient else {
-            print("meshage-call: no relay client — signal undelivered")
+            Logger(subsystem: "app.meshage", category: "call")
+                .info("no relay client — signal undelivered")
             return
         }
         if relayState != .connected {
             relay.connect()
-            for _ in 0..<20 {
+            for _ in 0..<12 {
                 if relayState == .connected { break }
                 try? await Task.sleep(for: .milliseconds(250))
             }
@@ -437,51 +638,80 @@ final class MessageService: ObservableObject {
         do {
             try await relay.route(envelope)
         } catch {
-            print("meshage-call: relay signal delivery failed: \(error)")
+            Logger(subsystem: "app.meshage", category: "call")
+                .error("relay signal delivery failed: \(String(describing: error), privacy: .public)")
         }
     }
 
+    // MARK: Content envelopes (ordering + gaps)
+
+    /// Handle one msg/endpoints envelope. Returns true when the envelope was
+    /// consumed (persisted, duplicate, or replay) — i.e. safe to ack; false
+    /// when it must be redelivered (undecryptable: key state may catch up).
     private func handleContentEnvelope(
         _ envelope: Envelope,
         senderBundle: IdentityPublicBundle,
         senderRoutingID: String,
         contact: Contact,
         via: IncomingVia
-    ) async {
-        guard let conv = store.conversation(peerRoutingID: senderRoutingID) else { return }
+    ) async -> Bool {
+        guard let conv = store.conversation(peerRoutingID: senderRoutingID) else { return true }
 
-        // 3. Dedupe (id) + ordering (seq watermark, PLAN §5/§9).
+        // Dedupe (id) — relays may redeliver.
         let exists = (try? await store.database.dbWriter.read { db in
             try Message.filter(sql: "id = ?", arguments: [envelope.id]).fetchCount(db) > 0
         }) ?? false
-        guard !exists else { return }
+        guard !exists else { return true }
         let incomingSeq = envelope.seq ?? (conv.recvSeqWatermark + 1)
-        guard incomingSeq > conv.recvSeqWatermark else { return } // duplicate/old
 
         // 4. Decrypt. Message bodies ride the per-direction hash ratchet
         //    (context = sender routing ID); endpoint updates use a separate
         //    static context so they never consume ratchet positions.
-        guard let body = envelope.body else { return }
+        guard let body = envelope.body else { return true }
         let isEndpointUpdate = envelope.type == .endpoints
         let session = try? identity.session(
             with: senderBundle,
             context: isEndpointUpdate ? "endpoints/\(senderRoutingID)" : senderRoutingID
         )
-        guard let session else { return }
+        guard let session else { return true }
 
         var chain: Data
+        var advanceWatermark: Bool
+        let baseChain = conv.recvChain.flatMap { Data(base64Encoded: $0) }.map(PairwiseSession.nextChainKey)
+            ?? session.initialChainKey
+
         if isEndpointUpdate {
             chain = session.initialChainKey
-        } else {
-            // Stored recvChain = key of the last received message from this peer.
-            let last = conv.recvChain.flatMap { Data(base64Encoded: $0) }
-            chain = last.map(PairwiseSession.nextChainKey) ?? session.initialChainKey
-            for _ in 0..<max(0, incomingSeq - conv.recvSeqWatermark - 1) {
+            advanceWatermark = false
+        } else if incomingSeq <= conv.recvSeqWatermark {
+            // Late arrival for a gap we skipped: the hash ratchet cannot run
+            // backward, but the skipped positions' chains were stashed when
+            // the gap was crossed (PLAN-v5 §6.3). No stash → duplicate/replay.
+            guard let stashed = pendingChains[conv.id]?.removeValue(forKey: incomingSeq) else {
+                return true
+            }
+            chain = stashed
+            advanceWatermark = false
+        } else if incomingSeq > conv.recvSeqWatermark + 1 {
+            // Gap: decrypt this message now (ratchet derives forward), stash
+            // the skipped positions' chains for late arrivals, and do NOT
+            // advance the watermark — the old code jumped it here, which
+            // permanently rejected the missing message when it arrived late
+            // (PLAN-v5 root cause R10).
+            chain = baseChain
+            for _ in 0..<(incomingSeq - conv.recvSeqWatermark - 1) {
                 chain = PairwiseSession.nextChainKey(chain)
             }
+            stashGapChains(convID: conv.id, base: baseChain, from: conv.recvSeqWatermark + 1, upto: incomingSeq)
+            advanceWatermark = false
+        } else {
+            // Contiguous: advance the watermark + recv chain.
+            chain = baseChain
+            advanceWatermark = true
         }
+
         guard let payload = try? session.openPayload(body, chainKey: chain) else {
-            return // undecryptable = not for us / tampered — drop
+            return false // undecryptable = not for us / tampered / key race — keep queued
         }
 
         let now = Date().timeIntervalSince1970
@@ -502,12 +732,16 @@ final class MessageService: ObservableObject {
             receivedAt: now
         )
 
+        let advance = advanceWatermark
+        let chainForSave = chain
         _ = try? await store.database.dbWriter.write { db in
             guard var updated = try Conversation.fetchOne(db, key: conv.id) else { return }
-            if !isEndpointUpdate {
-                // Endpoint updates ride outside the ratchet — no chain/watermark move.
+            // Advance the watermark only when contiguous — a late gap message
+            // must never move it backward (or forward past a still-missing
+            // position, which the old code did, PLAN-v5 R10).
+            if advance && !isEndpointUpdate {
                 updated.recvSeqWatermark = incomingSeq
-                updated.recvChain = chain.base64EncodedString()
+                updated.recvChain = chainForSave.base64EncodedString()
             }
             updated.lastMessageAt = now
             if payload.kind == .text { updated.unreadCount += 1 }
@@ -516,23 +750,35 @@ final class MessageService: ObservableObject {
             try savedMessage.save(db)
         }
 
-        // 5. Transport-level ack on direct links (relay acks the inbox item).
-        if case .direct = via, let transport = directSessions[senderRoutingID]?.transport {
-            try? await transport.send(Envelope(type: .ack, id: envelope.id))
+        // Delivered receipt (sealed, direct or relay — PLAN-v5 §6.3). Content
+        // only; endpoint updates and gap replays don't receipt.
+        if !isEndpointUpdate, payload.kind == .text || payload.kind == .attachmentMeta {
+            Task { await sendReceipt(to: contact, peerBundle: senderBundle, convID: conv.id, messageID: envelope.id, read: false) }
         }
 
-        // 6. Endpoint updates refresh reachability hints (PLAN §3).
+        // 5. Endpoint updates refresh reachability hints (PLAN §3).
         if let endpoints = payload.endpoints {
             store.updateEndpoints(routingID: senderRoutingID, endpoints: endpoints, replace: false)
         }
+        return true
     }
 
-    private func handleReceipt(_ envelope: Envelope) {
-        // Direct-only; over relay, receipts ride sealed .msg bodies (PLAN §5).
-        guard let body = envelope.body,
-              let payload = try? JSONDecoder().decode(ReceiptPayload.self, from: body) else { return }
-        let state: MessageDeliveryState = payload.state == .read ? .read : .delivered
-        store.markMessageState(messageID: payload.messageID, state: state)
+    /// Stash chain keys for `from..<upto` (bounded per conversation) so late
+    /// messages inside the gap decrypt when they eventually arrive.
+    private func stashGapChains(convID: String, base: Data, from: Int, upto: Int) {
+        var stash = pendingChains[convID] ?? [:]
+        var chain = base
+        for seq in from..<upto {
+            stash[seq] = chain
+            chain = PairwiseSession.nextChainKey(chain)
+        }
+        if stash.count > maxStashedChains {
+            // Keep the highest seqs — the nearest to the watermark are the
+            // most likely to arrive late.
+            let keep = Set(stash.keys.sorted(by: >).prefix(maxStashedChains))
+            stash = stash.filter { keep.contains($0.key) }
+        }
+        pendingChains[convID] = stash
     }
 
     private func handleChunk(_ envelope: Envelope) {
@@ -550,30 +796,63 @@ final class MessageService: ObservableObject {
         }
     }
 
-    // MARK: Receipts & presence
+    // MARK: Receipts (PLAN-v5 §6.3)
 
-    /// Send read receipts for a conversation's incoming messages (direct only —
-    /// relays never learn read state, PLAN §5).
+    /// Sealed receipt: `.receipt` envelope type, static `receipts/<sender>`
+    /// context (no seq — never touches the message ratchet), delivered
+    /// direct-first or via the relay. Old relays reject routed receipts with
+    /// an error frame; that is an accepted degradation, not a message failure.
+    private func sendReceipt(to contact: Contact, peerBundle: IdentityPublicBundle, convID: String?, messageID: String, read: Bool) async {
+        guard let session = try? identity.session(with: peerBundle, context: "receipts/\(myRoutingID)") else { return }
+        let payload = InnerPayload(receipt: ReceiptPayload(messageID: messageID, state: read ? .read : .delivered))
+        guard let body = try? session.seal(payload: payload, chainKey: session.initialChainKey) else { return }
+        var env = Envelope(
+            type: .receipt,
+            to: peerBundle.base64,
+            conv: convID,
+            sender: identity.bundle.base64,
+            body: body
+        )
+        try? env.sign(with: identity.keystore)
+        if await sendDirect(env, contact: contact, waitAck: false) != nil { return }
+        try? await relayClient?.route(env)
+    }
+
+    /// Incoming `.receipt`: v5 sealed form first, legacy unsealed direct form
+    /// second (older peers).
+    private func handleReceiptEnvelope(_ envelope: Envelope, senderBundle: IdentityPublicBundle, senderRoutingID: String) async {
+        if let body = envelope.body,
+           let session = try? identity.session(with: senderBundle, context: "receipts/\(senderRoutingID)"),
+           let payload = try? session.openPayload(body, chainKey: session.initialChainKey),
+           let receipt = payload.receipt {
+            store.markMessageState(messageID: receipt.messageID, state: receipt.state == .read ? .read : .delivered)
+            return
+        }
+        handleReceipt(envelope)
+    }
+
+    /// Legacy direct-transport receipt (unsealed JSON body).
+    private func handleReceipt(_ envelope: Envelope) {
+        guard let body = envelope.body,
+              let payload = try? JSONDecoder().decode(ReceiptPayload.self, from: body) else { return }
+        let state: MessageDeliveryState = payload.state == .read ? .read : .delivered
+        store.markMessageState(messageID: payload.messageID, state: state)
+    }
+
+    /// Mark a conversation read and send read receipts for every delivered
+    /// incoming message — over an open direct link, otherwise sealed via the
+    /// relay (relays see only opaque receipts, PLAN-v5 §6.3).
     func markConversationRead(convID: String) {
         store.markRead(convID: convID)
         guard let conv = store.conversation(id: convID),
               let contact = store.contact(routingID: conv.peerRoutingID),
-              let peerBundle = contact.identity,
-              let transport = directSessions[conv.peerRoutingID]?.transport else { return }
-        _ = peerBundle
+              let peerBundle = contact.identity else { return }
 
-        let receipts = (store.messagesByConv[convID] ?? []).filter { !$0.isOutgoing && $0.state == "delivered" }
+        let receipts = (store.messagesByConv[convID] ?? []).filter { !$0.isOutgoing && $0.state == MessageDeliveryState.delivered.rawValue }
         for message in receipts {
-            let payload = ReceiptPayload(messageID: message.id, state: .read)
-            var env = Envelope(
-                type: .receipt,
-                to: peerBundle.base64,
-                conv: convID,
-                sender: identity.bundle.base64,
-                body: try? JSONEncoder().encode(payload)
-            )
-            try? env.sign(with: identity.keystore)
-            Task { try? await transport.send(env) }
+            Task {
+                await sendReceipt(to: contact, peerBundle: peerBundle, convID: convID, messageID: message.id, read: true)
+            }
         }
     }
 
