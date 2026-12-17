@@ -10,8 +10,10 @@ protocol ClientSocket: AnyObject, Sendable {
     var connectionID: String { get }
     /// Human-readable peer label (IP or "unknown") for per-IP rate limiting.
     var peer: String { get }
-    /// Send raw wire bytes (one JSON envelope or relay error frame).
-    func send(_ data: Data) async
+    /// Send raw wire bytes (one JSON envelope or relay error frame). Throws
+    /// when the write fails or times out — callers treat the session as dead.
+    /// Fire-and-forget writes hid dead sockets from routing.
+    func send(_ data: Data) async throws
     /// Close the connection.
     func close() async
 }
@@ -50,6 +52,9 @@ struct WSSession: Sendable {
     let challenge: Data
     /// Set after a valid signed hello: the sender's routing ID (64-char hex).
     var routingID: String?
+    /// Cancelled once the signed hello authenticates (PLAN §7 auth deadline);
+    /// unauthenticated sockets used to sit in the session table forever.
+    var authDeadline: Task<Void, Never>?
 }
 
 /// The relay's WebSocket brain (PLAN §7): challenge authentication, envelope
@@ -89,6 +94,8 @@ actor WebSocketHub {
 
     /// Register a fresh connection and send the signed-hello challenge:
     /// `Envelope(type: .hello, body: <32 random bytes as hex>)` (PLAN §7).
+    /// Arms the auth deadline (`RELAY_AUTH_TIMEOUT_SECONDS`) so sockets that
+    /// never complete the handshake are closed instead of leaking.
     func accept(socket: any ClientSocket) async {
         let nonce = (0..<32).map { _ in UInt8.random(in: 0...255) }
         let hex = Data(nonce).hexString
@@ -97,16 +104,38 @@ actor WebSocketHub {
             socket: socket,
             ip: socket.peer,
             challenge: challenge.body ?? Data(),
-            routingID: nil
+            routingID: nil,
+            authDeadline: nil
         )
-        if let data = try? challenge.encoded() {
-            await socket.send(data)
+        if config.authTimeoutSeconds > 0 {
+            let deadline = config.authTimeoutSeconds
+            sessions[socket.connectionID]?.authDeadline = Task {
+                try? await Task.sleep(for: .seconds(deadline))
+                guard !Task.isCancelled else { return }
+                await self.evictUnauthenticated(socket.connectionID)
+            }
         }
+        if let data = try? challenge.encoded() {
+            try? await socket.send(data)
+        }
+    }
+
+    /// Close a connection that never completed the signed-hello handshake.
+    private func evictUnauthenticated(_ connectionID: String) async {
+        guard let session = sessions.removeValue(forKey: connectionID),
+              session.routingID == nil else { return }
+        if let routingID = session.routingID, byRoutingID[routingID] == connectionID {
+            byRoutingID.removeValue(forKey: routingID)
+        }
+        logger.debug("closing socket past auth deadline", metadata: ["connectionID": .string(connectionID)])
+        try? await session.socket.send(RelayErrorFrame.auth.data(detail: "authentication deadline exceeded"))
+        await session.socket.close()
     }
 
     /// Drop a connection and its routing entry.
     func disconnect(socket: any ClientSocket) async {
         guard let session = sessions.removeValue(forKey: socket.connectionID) else { return }
+        session.authDeadline?.cancel()
         if let routingID = session.routingID, byRoutingID[routingID] == socket.connectionID {
             byRoutingID.removeValue(forKey: routingID)
         }
@@ -179,6 +208,7 @@ actor WebSocketHub {
             logger.error("registration during hello failed", metadata: ["error": "\(error)"])
         }
         sessions[socket.connectionID]?.routingID = routingID
+        sessions[socket.connectionID]?.authDeadline?.cancel()
         // Last connection wins for live delivery; earlier sockets stay open.
         byRoutingID[routingID] = socket.connectionID
         logger.debug("client authenticated", metadata: ["routingID": .string(routingID)])
@@ -215,13 +245,17 @@ actor WebSocketHub {
             }
             let queued = await inbox.fetchAll(routingID: senderRoutingID)
             for queuedEnvelope in queued {
-                if let data = try? queuedEnvelope.encoded() {
-                    await socket.send(data)
+                guard let data = try? queuedEnvelope.encoded() else { continue }
+                do {
+                    try await socket.send(data)
+                } catch {
+                    logger.debug("fetch interrupted by failed write", metadata: ["error": "\(error)"])
+                    return
                 }
             }
             let sentinel = Envelope(type: .fetch, body: Data("done".utf8))
             if let data = try? sentinel.encoded() {
-                await socket.send(data)
+                try? await socket.send(data)
             }
 
         case .msg, .chunk, .endpoints, .call:
@@ -268,7 +302,7 @@ actor WebSocketHub {
                 "from": .string(String(senderRoutingID.prefix(16))),
                 "to": .string(String(recipient.prefix(16))),
             ])
-            await target.socket.send(raw)
+            try? await target.socket.send(raw)
             return
         }
 
@@ -298,6 +332,6 @@ actor WebSocketHub {
     }
 
     private func sendError(_ socket: any ClientSocket, _ code: RelayErrorFrame, detail: String = "") async {
-        await socket.send(code.data(detail: detail))
+        try? await socket.send(code.data(detail: detail))
     }
 }

@@ -152,43 +152,131 @@ func routes(_ app: Application, services: RelayServices) throws {
 
     // MARK: WebSocket (PLAN §7 relay protocol)
 
-    app.webSocket("ws") { req, ws in
+    app.webSocket("ws", maxFrameSize: .init(integerLiteral: services.config.maxMessageBytes)) { req, ws in
+        // Server-side heartbeat: WebSocketKit pings at this cadence and closes
+        // the connection with 1006 when a pong never arrives (half-open sockets
+        // from suspended phones would otherwise be routed to forever).
+        if services.config.heartbeatIntervalSeconds > 0 {
+            ws.pingInterval = .seconds(Int64(services.config.heartbeatIntervalSeconds))
+        }
         let hub = services.hub
         let socket = VaporClientSocket(ws: ws, peer: req.remoteAddress?.ipAddress ?? "unknown")
+        socket.startConsumer(hub: hub)
         Task { await hub.accept(socket: socket) }
         // Clients send one UTF-8 JSON envelope per TEXT frame; binary frames are
-        // accepted too so either framing reaches the hub.
+        // accepted too so either framing reaches the hub. Frames flow through
+        // the per-connection pump so the hub processes them strictly in order.
         ws.onText { _, text in
-            Task { await hub.handleFrame(Data(text.utf8), from: socket) }
+            socket.framePump.enqueue(Data(text.utf8))
         }
         ws.onBinary { _, buffer in
-            let frame = Data(buffer.readableBytesView)
-            Task { await hub.handleFrame(frame, from: socket) }
+            socket.framePump.enqueue(Data(buffer.readableBytesView))
         }
         ws.onClose.whenComplete { _ in
-            Task { await hub.disconnect(socket: socket) }
+            Task { await socket.close(); await hub.disconnect(socket: socket) }
         }
     }
+}
+
+/// Per-connection inbound frame queue. One consumer task hands frames to the
+/// hub strictly in order; a connection that outruns the in-flight buffer is
+/// closed with a rate error instead of growing memory without bound.
+final class FrameChannel: @unchecked Sendable {
+    /// Frames awaiting the consumer.
+    let stream: AsyncStream<Data>
+    private let continuation: AsyncStream<Data>.Continuation
+    private let capacity: Int
+    private let lock = NSLock()
+    private var inFlight = 0
+    private var overflow = false
+
+    init(capacity: Int = 256) {
+        self.capacity = capacity
+        var continuation: AsyncStream<Data>.Continuation!
+        stream = AsyncStream(bufferingPolicy: .unbounded) { continuation = $0 }
+        self.continuation = continuation
+    }
+
+    var isOverflowed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return overflow
+    }
+
+    func enqueue(_ frame: Data) {
+        lock.lock()
+        guard !overflow else { lock.unlock(); return }
+        inFlight += 1
+        if inFlight > capacity {
+            overflow = true
+            lock.unlock()
+            continuation.finish()
+            return
+        }
+        lock.unlock()
+        continuation.yield(frame)
+    }
+
+    /// Called by the consumer once a frame has been handled.
+    func processed() {
+        lock.lock(); inFlight -= 1; lock.unlock()
+    }
+
+    /// End the stream (connection closed).
+    func finish() {
+        continuation.finish()
+    }
+}
+
+enum VaporSocketError: Error {
+    case writeTimeout
 }
 
 /// Adapts a Vapor `WebSocket` to the hub's transport-agnostic `ClientSocket`.
 final class VaporClientSocket: ClientSocket, @unchecked Sendable {
     let connectionID = UUID().uuidString
     let peer: String
+    let framePump = FrameChannel()
 
     private let ws: WebSocket
+    private var consumer: Task<Void, Never>?
 
     init(ws: WebSocket, peer: String) {
         self.ws = ws
         self.peer = peer
     }
 
-    func send(_ data: Data) async {
-        // Fire-and-forget write; connection errors surface via onClose.
-        ws.send(data, promise: nil)
+    /// Start the ordered frame consumer (once, from the route handler).
+    func startConsumer(hub: WebSocketHub) {
+        consumer = Task { [hub, pump = framePump, weak self] in
+            guard let socket = self else { return }
+            for await frame in pump.stream {
+                if pump.isOverflowed { break }
+                await hub.handleFrame(frame, from: socket)
+                pump.processed()
+            }
+            if pump.isOverflowed {
+                try? await socket.send(RelayErrorFrame.rate.data(detail: "inbound buffer exceeded"))
+                await socket.close()
+                await hub.disconnect(socket: socket)
+            }
+        }
+    }
+
+    /// Send and await write completion, bounded by an event-loop timeout —
+    /// `promise: nil` meant routing never learned a socket had died.
+    func send(_ data: Data) async throws {
+        let promise = ws.eventLoop.makePromise(of: Void.self)
+        let timeout = ws.eventLoop.scheduleTask(in: .seconds(10)) {
+            promise.fail(VaporSocketError.writeTimeout)
+        }
+        promise.futureResult.whenComplete { _ in timeout.cancel() }
+        ws.send(data, promise: promise)
+        try await promise.futureResult.get()
     }
 
     func close() async {
+        framePump.finish()
+        consumer?.cancel()
         try? await ws.close()
     }
 }

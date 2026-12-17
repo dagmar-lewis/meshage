@@ -71,7 +71,7 @@ final class PushGatewayHTTPTests: XCTestCase {
 
     func testRegisterUpsertsToken() async throws {
         let routingID = String(repeating: "a", count: 64)
-        let res = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "feedface0011"))
+        let res = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "feedface0011", kind: nil))
         XCTAssertEqual(res.status, .ok)
         let decoded = try JSONDecoder().decode(RegisterAckResponse.self, from: Data(res.body.readableBytesView))
         XCTAssertTrue(decoded.ok)
@@ -80,12 +80,12 @@ final class PushGatewayHTTPTests: XCTestCase {
     }
 
     func testRegisterRejectsBadRoutingID() async throws {
-        let res = try await performJSON(.POST, "register", PushRegisterRequest(routingID: "not-hex", token: "feedface0011"))
+        let res = try await performJSON(.POST, "register", PushRegisterRequest(routingID: "not-hex", token: "feedface0011", kind: nil))
         XCTAssertEqual(res.status, .badRequest)
     }
 
     func testRegisterRejectsBadToken() async throws {
-        let res = try await performJSON(.POST, "register", PushRegisterRequest(routingID: String(repeating: "a", count: 64), token: "zzzz-not-hex"))
+        let res = try await performJSON(.POST, "register", PushRegisterRequest(routingID: String(repeating: "a", count: 64), token: "zzzz-not-hex", kind: nil))
         XCTAssertEqual(res.status, .badRequest)
     }
 
@@ -93,10 +93,10 @@ final class PushGatewayHTTPTests: XCTestCase {
 
     func testPushSendsToAllRegisteredTokens() async throws {
         let routingID = String(repeating: "b", count: 64)
-        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "feedface0001"))
-        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "feedface0002"))
+        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "feedface0001", kind: nil))
+        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "feedface0002", kind: nil))
 
-        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: routingID, relayURL: "https://relay.example"))
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: routingID, relayURL: "https://relay.example", kind: nil))
         XCTAssertEqual(res.status, .ok)
         let decoded = try JSONDecoder().decode(PushResultResponse.self, from: Data(res.body.readableBytesView))
         XCTAssertEqual(decoded.sent, 2)
@@ -106,7 +106,7 @@ final class PushGatewayHTTPTests: XCTestCase {
     }
 
     func testPushUnknownRoutingIDSendsNothing() async throws {
-        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: String(repeating: "c", count: 64), relayURL: nil))
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: String(repeating: "c", count: 64), relayURL: nil, kind: nil))
         XCTAssertEqual(res.status, .ok)
         let decoded = try JSONDecoder().decode(PushResultResponse.self, from: Data(res.body.readableBytesView))
         XCTAssertEqual(decoded.sent, 0)
@@ -116,11 +116,11 @@ final class PushGatewayHTTPTests: XCTestCase {
 
     func testPushPrunesUnregisteredTokens() async throws {
         let routingID = String(repeating: "d", count: 64)
-        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "deadbeef01"))
-        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "cafebabe02"))
+        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "deadbeef01", kind: nil))
+        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "cafebabe02", kind: nil))
         await sender.failUnregistered("deadbeef01")
 
-        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: routingID, relayURL: nil))
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: routingID, relayURL: nil, kind: nil))
         XCTAssertEqual(res.status, .ok)
         let decoded = try JSONDecoder().decode(PushResultResponse.self, from: Data(res.body.readableBytesView))
         XCTAssertEqual(decoded.sent, 1)
@@ -129,7 +129,7 @@ final class PushGatewayHTTPTests: XCTestCase {
     }
 
     func testPushRejectsBadRoutingID() async throws {
-        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: "nope", relayURL: nil))
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: "nope", relayURL: nil, kind: nil))
         XCTAssertEqual(res.status, .badRequest)
     }
 
@@ -152,9 +152,9 @@ final class PushGatewayHTTPTests: XCTestCase {
             }
             let data: Data
             if path == "push" {
-                data = try JSONEncoder().encode(PushHookRequest(routingID: routingID, relayURL: nil))
+                data = try JSONEncoder().encode(PushHookRequest(routingID: routingID, relayURL: nil, kind: nil))
             } else {
-                data = try JSONEncoder().encode(PushRegisterRequest(routingID: routingID, token: "feedface0099"))
+                data = try JSONEncoder().encode(PushRegisterRequest(routingID: routingID, token: "feedface0099", kind: nil))
             }
             headers.replaceOrAdd(name: .contentType, value: "application/json")
             let tester = try securedApp.testable()
@@ -186,7 +186,7 @@ final class PushGatewayHTTPTests: XCTestCase {
 
     func testNoSharedSecretConfiguredMeansOpen() async throws {
         // The default services have no shared secret: headerless calls work.
-        let res = try await performJSON(.POST, "register", PushRegisterRequest(routingID: String(repeating: "1", count: 64), token: "feedface0011"))
+        let res = try await performJSON(.POST, "register", PushRegisterRequest(routingID: String(repeating: "1", count: 64), token: "feedface0011", kind: nil))
         XCTAssertEqual(res.status, .ok)
     }
 }

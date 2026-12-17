@@ -82,16 +82,37 @@ final class APNsPushSender: PushSender, @unchecked Sendable {
     }
 
     func send(routingID: String, token: String, kind: PushKind) async throws {
-        let request = APNSRequest(
-            message: kind == .voip ? PushPayloads.incomingCall() : PushPayloads.newMessage(),
-            deviceToken: token,
-            pushType: kind == .voip ? .voIP : .alert,
-            expiration: .immediately,
-            priority: .immediately,
-            apnsID: nil,
-            topic: topic,
-            collapseID: nil
-        )
+        // The two payloads are different APNSMessage types, so the request is
+        // built per kind — a ternary here defeats generic inference.
+        switch kind {
+        case .voip:
+            let request = APNSRequest(
+                message: PushPayloads.incomingCall(),
+                deviceToken: token,
+                pushType: .voip,
+                expiration: .immediately,
+                priority: .immediately,
+                apnsID: nil,
+                topic: topic,
+                collapseID: nil
+            )
+            try await send(request, routingID: routingID)
+        case .alert:
+            let request = APNSRequest(
+                message: PushPayloads.newMessage(),
+                deviceToken: token,
+                pushType: .alert,
+                expiration: .immediately,
+                priority: .immediately,
+                apnsID: nil,
+                topic: topic,
+                collapseID: nil
+            )
+            try await send(request, routingID: routingID)
+        }
+    }
+
+    private func send<Message: APNSMessage>(_ request: APNSRequest<Message>, routingID: String) async throws {
         do {
             _ = try await client.send(request)
         } catch let error as APNSError {

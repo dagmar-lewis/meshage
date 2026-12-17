@@ -29,6 +29,13 @@ struct RelayConfig: Sendable {
     var publicURL: String?
     /// `RELAY_DAILY_MESSAGE_LIMIT` — per-identity routed-message cap per UTC day (PLAN §12).
     var dailyMessageLimit: Int = 5000
+    /// `RELAY_HEARTBEAT_INTERVAL_SECONDS` — server WebSocket ping cadence. A connection
+    /// that fails to answer one ping before the next is closed by WebSocketKit itself.
+    /// 0 disables. 30 s sits below the ~60 s idle timeouts common in proxies/LBs.
+    var heartbeatIntervalSeconds: Int = 30
+    /// `RELAY_AUTH_TIMEOUT_SECONDS` — close sockets that never complete the signed-hello
+    /// handshake (they previously sat in the session table forever). 0 disables.
+    var authTimeoutSeconds: Int = 10
 
     // MARK: Derived abuse-control knobs (code defaults, not env-tunable in v1)
 
@@ -61,6 +68,8 @@ struct RelayConfig: Sendable {
         c.pushSharedSecret = env["RELAY_PUSH_SHARED_SECRET"].nonEmpty
         c.publicURL = env["RELAY_PUBLIC_URL"].nonEmpty
         c.dailyMessageLimit = env.int("RELAY_DAILY_MESSAGE_LIMIT") ?? c.dailyMessageLimit
+        c.heartbeatIntervalSeconds = env.int("RELAY_HEARTBEAT_INTERVAL_SECONDS") ?? c.heartbeatIntervalSeconds
+        c.authTimeoutSeconds = env.int("RELAY_AUTH_TIMEOUT_SECONDS") ?? c.authTimeoutSeconds
         return c
     }
 }

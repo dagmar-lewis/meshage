@@ -25,7 +25,7 @@ enum TestSupport {
 /// Push sender double that records sends and can be told which tokens to
 /// reject as unregistered (drives the prune path, PLAN §8).
 actor CountingPushSender: PushSender {
-    private var sends: [(routingID: String, token: String)] = []
+    private var sends: [(routingID: String, token: String, kind: PushKind)] = []
     /// Tokens that fail with `.unregistered`.
     private var unregistered: Set<String> = []
 
@@ -35,14 +35,14 @@ actor CountingPushSender: PushSender {
         unregistered.insert(token)
     }
 
-    func send(routingID: String, token: String) async throws {
+    func send(routingID: String, token: String, kind: PushKind) async throws {
         if unregistered.contains(token) {
             throw PushDeliveryError.unregistered
         }
-        sends.append((routingID, token))
+        sends.append((routingID, token, kind))
     }
 
-    func recorded() -> [(routingID: String, token: String)] {
+    func recorded() -> [(routingID: String, token: String, kind: PushKind)] {
         sends
     }
 

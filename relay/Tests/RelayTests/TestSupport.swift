@@ -87,6 +87,16 @@ actor MockClientSocket: ClientSocket {
         }
         return sent.count >= count
     }
+
+    /// Bounded poll until the hub closed this socket.
+    func waitForClosed(timeout: Duration = .seconds(5)) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if closed { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return closed
+    }
 }
 
 /// Push-hook double that records which routing IDs were notified (and why).

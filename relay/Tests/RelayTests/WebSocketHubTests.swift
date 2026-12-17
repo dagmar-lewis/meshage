@@ -302,6 +302,32 @@ import Testing
         #expect(await services.hub.connectedRoutingIDs().isEmpty)
         #expect(await services.hub.sessionCount() == 0)
     }
+
+    // MARK: Auth deadline (RELAY_AUTH_TIMEOUT_SECONDS)
+
+    @Test func unauthenticatedSocketClosedAfterAuthDeadline() async throws {
+        let services = makeServices { config in
+            config.authTimeoutSeconds = 1
+        }
+        let socket = MockClientSocket()
+        await services.hub.accept(socket: socket)
+        #expect(await services.hub.sessionCount() == 1)
+        #expect(await socket.waitForClosed(timeout: .seconds(4)), "unauthenticated socket was never evicted")
+        #expect(await services.hub.sessionCount() == 0)
+        let err = try TestSupport.relayError(from: await socket.frames[1])
+        #expect(err.code == "auth")
+    }
+
+    @Test func authenticatedSocketSurvivesAuthDeadline() async throws {
+        let services = makeServices { config in
+            config.authTimeoutSeconds = 1
+        }
+        let alice = SoftwareIdentityKeystore()
+        let socket = try await auth(services.hub, alice)
+        try? await Task.sleep(for: .seconds(1.5))
+        #expect(!(await socket.isClosed), "an authenticated socket must not be evicted by the auth deadline")
+        #expect(await services.hub.sessionCount() == 1)
+    }
 }
 
 /// TTL sweep end-to-end through `CleanupJob.run` (PLAN §7).

@@ -28,6 +28,16 @@ relay URL — exposure mode is invisible to the protocol.
 Mode 1 is what the compose stack and Caddyfile are tuned for; modes 2 and 3
 reuse the same `.env` and images.
 
+## Known limits (pre-v5)
+
+- **Per-IP message limits are shared by all clients behind one proxy.** Until the
+  per-identity limiting rework lands, the relay's WebSocket rate limit
+  (`RELAY_*_PER_MINUTE` buckets) keys on the connection IP. Behind Caddy or
+  Tailscale Funnel every client presents the proxy's address, so many people on
+  one relay share a single ~60 messages/minute bucket. For small deployments
+  this is invisible; for anything busier, raise the bucket in `deploy/.env` and
+  expect a proper fix in the v5 overhaul (PLAN-v5.md §5.3).
+
 ## Quickstart (Option A)
 
 All paths resolve against `deploy/` (the compose file's directory), so operator
