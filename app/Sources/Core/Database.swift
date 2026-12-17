@@ -86,6 +86,13 @@ final class AppDatabase: Sendable {
             }
         }
 
+        // M6: call-log rows carry a structured payload.
+        migrator.registerMigration("v2") { db in
+            try db.alter(table: "message") { t in
+                t.add(column: "callJSON", .text)
+            }
+        }
+
         return migrator
     }
 }

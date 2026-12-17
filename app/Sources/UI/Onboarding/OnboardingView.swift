@@ -73,15 +73,22 @@ struct OnboardingView: View {
         .background(Palette.background)
     }
 
+    /// Key generation is hardware-bound (Secure Enclave) — awaited in a Task
+    /// so the spinner actually animates and the UI stays responsive.
     private func create() {
         let name = alias.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else { return }
         isCreating = true
-        do {
-            try identity.createIdentity(alias: name)
-        } catch {
-            self.error = error.localizedDescription
-            isCreating = false
+        Task { [identity] in
+            do {
+                try await identity.createIdentity(alias: name)
+                await MainActor.run { isCreating = false }
+            } catch {
+                await MainActor.run {
+                    self.error = error.localizedDescription
+                    isCreating = false
+                }
+            }
         }
     }
 }

@@ -8,18 +8,18 @@ unreachable peers.
 > **meshage** is a working title — rename freely before anything user-facing exists.
 
 - **Full plan:** [PLAN.md](PLAN.md) (v4 — architecture, transport options, milestones, App Store compliance)
-- **Status:** M1–M3 codebase implemented (app + relay + push gateway + deploy + docs); M0 device spike and M4/M5 hardening remain
+- **Status:** M1–M3 codebase implemented (app + relay + push gateway + deploy + docs); M6 (1:1 voice/video calls) implemented, pending two-device verification; M0 device spike and M4/M5 hardening remain
 - **Layout & build:** see below; **self-hosting:** [docs/self-host-guide.md](docs/self-host-guide.md)
 
 ## Repo layout
 
 | Path | What | Build |
 |---|---|---|
-| `app/` | SwiftUI iOS app (Secure Enclave identity, contact cards, endpoint dialer, GRDB, Bonjour LAN mode, relay client) | `cd app && xcodegen generate && xcodebuild -project Meshage.xcodeproj -scheme Meshage build` |
+| `app/` | SwiftUI iOS app (Secure Enclave identity, contact cards, endpoint dialer, GRDB, Bonjour LAN mode, relay client, CallKit voice/video calls over WebRTC) | `cd app && xcodegen generate && xcodebuild -project Meshage.xcodeproj -scheme Meshage build` |
 | `MeshCore/` | SPM package: envelope codec, P-256+HPKE crypto, pairwise sessions (hash ratchet), contact cards, endpoint dialer — shared by everything | `cd MeshCore && swift test` |
 | `relay/` | Vapor relay — the ONE Docker image (default + self-host): inboxes, blob store, signed registration, quotas, TTL | `cd relay && swift test`; image: `docker build -f relay/Dockerfile .` from repo root |
 | `push-gateway/` | Vapor APNs gateway (Docker, next to default relay): content-free pushes, token registry | `cd push-gateway && swift test`; image: `docker build -f push-gateway/Dockerfile .` from repo root |
-| `deploy/` | docker-compose, Caddyfile, Tailscale Funnel script, env template | `docker compose -f deploy/docker-compose.yml up -d --build` (from repo root) |
+| `deploy/` | docker-compose (relay + push gateway + Caddy + coturn STUN/TURN), Caddyfile, Tailscale Funnel script, env template | `docker compose -f deploy/docker-compose.yml up -d --build` (from repo root) |
 | `docs/` | Protocol spec, threat model, self-host guide, network-modes guide | — |
 
 ## Protocol in one paragraph

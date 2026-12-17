@@ -1,13 +1,14 @@
 import SwiftUI
 import UserNotifications
 
-/// Composition root: database, identity, messaging, push.
+/// Composition root: database, identity, messaging, calls, push.
 @MainActor
 final class AppEnvironment: ObservableObject {
     let database: AppDatabase
     let store: ChatStore
     let identity: IdentityManager
     let messages: MessageService
+    let calls: CallService
     let push: PushService
 
     init() {
@@ -19,7 +20,12 @@ final class AppEnvironment: ObservableObject {
         identity = IdentityManager.shared
         store = ChatStore(database: database)
         messages = MessageService(store: store, identity: identity)
+        calls = CallService(store: store, identity: identity, messages: messages)
+        messages.calls = calls
         push = PushService(store: store)
+        push.incomingVoIPPush = { [weak self] callID in
+            self?.handleVoIPPush(callID: callID)
+        }
     }
 
     private var servicesStarted = false
@@ -29,10 +35,36 @@ final class AppEnvironment: ObservableObject {
     func startServices() {
         guard !servicesStarted else { return }
         servicesStarted = true
+        debugOnboardIfNeeded()
         messages.start()
+        push.registerVoIP()
         // Cache the routing ID for push registration.
         UserDefaults.standard.set(identity.routingID, forKey: "identity.routingID")
         debugSendIfRequested()
+    }
+
+    /// Debug/verification hook: `-debug.onboard <name>` creates an identity at
+    /// startup, so the onboarding/crypto path can be driven without UI
+    /// automation (same convention as `-debug.send`). Runs unconditionally —
+    /// `startServices` is gated on `isOnboarded`, which an un-onboarded app
+    /// never satisfies.
+    func debugOnboardIfNeeded() {
+        let args = ProcessInfo.processInfo.arguments
+        guard let idx = args.firstIndex(of: "-debug.onboard"), idx + 1 < args.count,
+              !identity.isOnboarded else { return }
+        print("meshage-debug: creating identity via -debug.onboard")
+        Task {
+            try? await identity.createIdentity(alias: args[idx + 1])
+            print("meshage-debug: -debug.onboard finished, isOnboarded=\(identity.isOnboarded)")
+        }
+    }
+
+    /// VoIP push landed (M6 D5): content-free, so the offer itself arrives
+    /// via the relay fetch that `startServices()` triggers; CallService rings
+    /// through CallKit the moment it decrypts.
+    func handleVoIPPush(callID: String?) {
+        startServices()
+        calls.noteIncomingPush(callID: callID)
     }
 
     /// Debug/verification hook (matches the existing `-debug.*` launch-argument
@@ -80,17 +112,27 @@ struct MeshageApp: App {
                     OnboardingView()
                 }
             }
+            // CallScreenPresenter must sit *below* the environmentObject
+            // injections — later chain transforms wrap earlier ones, and
+            // environment values only flow downward, never up to ancestors.
+            .modifier(CallScreenPresenter())
             .environmentObject(app.store)
             .environmentObject(app.identity)
             .environmentObject(app.messages)
             .environmentObject(app.messages.blob)
+            .environmentObject(app.calls)
             .environmentObject(app.push)
             .environmentObject(app)
             .animation(Theme.Motion.defaultSpring, value: app.identity.isOnboarded)
-            .onAppear { if app.identity.isOnboarded { app.startServices() } }
+            .onAppear {
+                app.debugOnboardIfNeeded()
+                if app.identity.isOnboarded { app.startServices() }
+            }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active && app.identity.isOnboarded {
                     app.startServices()
+                    // iOS killed our sockets while suspended — re-dial.
+                    app.messages.ensureConnected()
                 }
             }
         }

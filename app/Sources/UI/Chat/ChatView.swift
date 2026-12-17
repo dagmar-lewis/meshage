@@ -7,9 +7,12 @@ struct ChatView: View {
     @EnvironmentObject private var store: ChatStore
     @EnvironmentObject private var messages: MessageService
     @EnvironmentObject private var blob: BlobService
+    @EnvironmentObject private var calls: CallService
 
     let conversationID: String
     @State private var draft = ""
+    /// Picked media awaiting the compose sheet (preview + caption → send).
+    @State private var pendingMedia: PendingMedia?
 
     private var conversation: Conversation? {
         store.conversation(id: conversationID)
@@ -32,7 +35,8 @@ struct ChatView: View {
     }
 
     private func content(_ conversation: Conversation) -> some View {
-        VStack(spacing: 0) {
+        let onAttachment = makeAttachmentHandler(for: conversation)
+        return VStack(spacing: 0) {
             // Thread
             ScrollView {
                 ScrollViewReader { proxy in
@@ -71,29 +75,52 @@ struct ChatView: View {
                     Task { await messages.send(convID: convID, text: text) }
                 },
                 onTyping: { messages.setTyping(convID: conversation.id) },
-                onAttachment: { data in
-                    let convID = conversation.id
-                    Task {
-                        await messages.sendAttachment(
-                            convID: convID, data: data,
-                            name: "photo.jpg", mimeType: "image/jpeg"
-                        )
-                    }
-                }
+                onAttachment: onAttachment
             )
             .padding(.horizontal, Theme.Space.md)
             .padding(.vertical, Theme.Space.sm)
             .background(Palette.surfaceElevated)
         }
         .background(Palette.background)
+        .sheet(item: $pendingMedia) { media in
+            AttachmentComposeView(
+                media: media,
+                onSend: { caption in
+                    pendingMedia = nil
+                    Task { [messages] in
+                        await messages.sendAttachment(
+                            convID: media.convID, data: media.data,
+                            name: "photo.jpg", mimeType: media.mimeType,
+                            caption: caption.isEmpty ? nil : caption
+                        )
+                    }
+                },
+                onCancel: { pendingMedia = nil }
+            )
+        }
         .navigationTitle(contact?.alias ?? conversation.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                ConnectionBadge(
-                    state: messages.reachability[conversation.peerRoutingID]
-                        ?? (messages.relayState == .connected ? .relayed : .offline)
-                )
+                HStack(spacing: Theme.Space.sm) {
+                    // Calls (M6): audio + video, one call at a time.
+                    Button {
+                        calls.startCall(convID: conversation.id, video: false)
+                    } label: {
+                        Image(systemName: "phone")
+                    }
+                    .disabled(calls.currentCall != nil)
+                    Button {
+                        calls.startCall(convID: conversation.id, video: true)
+                    } label: {
+                        Image(systemName: "video")
+                    }
+                    .disabled(calls.currentCall != nil)
+                    ConnectionBadge(
+                        state: messages.reachability[conversation.peerRoutingID]
+                            ?? (messages.relayState == .connected ? .relayed : .offline)
+                    )
+                }
             }
         }
         .onAppear {
@@ -113,6 +140,98 @@ struct ChatView: View {
             Task { await blob.fetchAndStore(meta, peer: peer) }
         }
     }
+
+    /// Camera originals can be 25–75 MB (ProRAW/48MP) — downscale before the
+    /// relay upload (kept out-of-line so the Composer view-builder type-checks).
+    private func makeAttachmentHandler(for conversation: Conversation) -> (Data) -> Void {
+        let convID = conversation.id
+        return { data in
+            let prepared = ImageAttachment.prepare(data)
+            let preview = prepared.flatMap { UIImage(data: $0.data) }
+            pendingMedia = PendingMedia(
+                convID: convID,
+                data: prepared?.data ?? data,
+                mimeType: prepared?.mimeType ?? "image/jpeg",
+                preview: preview
+            )
+        }
+    }
+}
+
+/// Media picked in the composer, waiting in the compose sheet (M6-UX).
+struct PendingMedia: Identifiable {
+    let id = UUID()
+    let convID: String
+    let data: Data
+    let mimeType: String
+    let preview: UIImage?
+}
+
+/// Full-screen compose sheet: image preview + caption, then send.
+/// (iMessage-style — "add" shows the media; sending is explicit.)
+struct AttachmentComposeView: View {
+    let media: PendingMedia
+    let onSend: (String) -> Void
+    let onCancel: () -> Void
+
+    @State private var caption = ""
+    @FocusState private var captionFocused: Bool
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Palette.background.ignoresSafeArea()
+                VStack(spacing: Theme.Space.md) {
+                    if let preview = media.preview {
+                        Image(uiImage: preview)
+                            .resizable()
+                            .scaledToFit()
+                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.lg))
+                            .padding(.horizontal, Theme.Space.md)
+                    } else {
+                        EmptyStateView(icon: "photo", title: "Attachment ready", detail: "This media type will be sent as-is.")
+                    }
+                    Spacer()
+                }
+                .padding(.top, Theme.Space.md)
+            }
+            .navigationTitle("Send photo")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(action: onCancel) {
+                        Image(systemName: "xmark")
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(action: send) {
+                        Image(systemName: "arrow.up")
+                            .font(.body.weight(.bold))
+                            .foregroundStyle(Palette.bubbleOutgoingText)
+                            .padding(Theme.Space.xxs)
+                            .background(Palette.accent, in: Circle())
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                HStack(spacing: Theme.Space.sm) {
+                    TextField("Add a caption…", text: $caption, axis: .vertical)
+                        .lineLimit(1...4)
+                        .focused($captionFocused)
+                        .padding(.horizontal, Theme.Space.md)
+                        .padding(.vertical, Theme.Space.sm)
+                        .background(Palette.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.lg))
+                }
+                .padding(.horizontal, Theme.Space.md)
+                .padding(.bottom, Theme.Space.sm)
+            }
+        }
+        .preferredColorScheme(.light)
+    }
+
+    private func send() {
+        onSend(caption.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
 }
 
 /// One message. Outgoing: accent bubble, right. Incoming: surface bubble, left.
@@ -126,12 +245,33 @@ struct MessageBubble: View {
     let peerBundle: IdentityPublicBundle?
 
     var body: some View {
+        // Ended calls render as centered rows, not bubbles (M6).
+        if message.kind == .callLog {
+            CallLogRow(log: message.callLog ?? CallLog(video: false, state: .failed, durationMs: 0), isOutgoing: isOutgoing)
+        } else {
+            messageBubble
+        }
+    }
+
+    private var messageBubble: some View {
         HStack(alignment: .bottom, spacing: Theme.Space.xs) {
             if isOutgoing { Spacer(minLength: Theme.Space.xl * 2) }
 
             VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 2) {
                 if message.kind == .attachment, let meta = message.attachmentMeta {
                     attachmentContent(meta)
+                    // Live upload percent + speed while the blob is in flight.
+                    if isOutgoing, message.state == MessageDeliveryState.sending.rawValue,
+                       let progress = blob.uploadProgress[message.id] {
+                        Text(Self.uploadStatusLine(progress))
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Palette.bubbleOutgoingText.opacity(0.85))
+                    }
+                    // Caption rides in the sealed payload alongside the image.
+                    if let caption = message.text, !caption.isEmpty {
+                        Text(caption)
+                            .textSelection(.enabled)
+                    }
                 } else if let text = message.text, !text.isEmpty {
                     Text(text)
                         .textSelection(.enabled)
@@ -193,6 +333,17 @@ struct MessageBubble: View {
     private var timeString: String {
         let date = Date(timeIntervalSince1970: message.ts / 1000)
         return date.formatted(date: .omitted, time: .shortened)
+    }
+
+    /// "42% · 318 KB/s" — live upload counter on the outgoing bubble.
+    static func uploadStatusLine(_ progress: BlobService.UploadProgress) -> String {
+        let pct = progress.total > 0
+            ? Int((Double(progress.sent) / Double(progress.total) * 100).rounded())
+            : 0
+        let elapsed = max(0.5, Date().timeIntervalSince(progress.startedAt))
+        let bytesPerSecond = Int64(Double(progress.sent) / elapsed)
+        let speed = ByteCountFormatter.string(fromByteCount: bytesPerSecond, countStyle: .file)
+        return "\(pct)% · \(speed)/s"
     }
 }
 

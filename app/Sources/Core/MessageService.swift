@@ -2,6 +2,7 @@ import MeshCore
 import Combine
 import CryptoKit
 import Foundation
+import OSLog
 
 /// A live, authenticated direct session to one contact.
 struct DirectSession {
@@ -17,6 +18,9 @@ struct DirectSession {
 final class MessageService: ObservableObject {
     let store: ChatStore
     let identity: IdentityManager
+    /// Call-signaling sink (M6) — set by the composition root at startup.
+    /// `weak` because AppEnvironment owns both services.
+    weak var calls: CallService?
 
     @Published private(set) var relayState: RelayConnectionState = .idle
     @Published private(set) var reachability: [String: ReachabilityState] = [:]
@@ -75,6 +79,22 @@ final class MessageService: ObservableObject {
         Task { try? await client.register() }
     }
 
+    /// Called on foregrounding (`scenePhase == .active`): iOS kills sockets
+    /// when an app is suspended, and without this the app stayed offline
+    /// until manually relaunched. If a relay is configured but not live,
+    /// reconnect now — `RelayClient` also auto-retries with backoff.
+    func ensureConnected() {
+        guard store.setting("relay.url") != nil else { return }
+        guard let relay = relayClient else {
+            startRelay()
+            return
+        }
+        if relayState != .connected && relayState != .connecting {
+            print("meshage-relay: foreground reconnect (\(relayState))")
+            relay.connect()
+        }
+    }
+
     func startListener() {
         let listener = DirectListener(
             myBundle: { [identity] in identity.bundle },
@@ -100,23 +120,17 @@ final class MessageService: ObservableObject {
     }
 
     /// Send an image attachment: encrypt → upload blob → announce metadata E2E.
-    func sendAttachment(convID: String, data: Data, name: String, mimeType: String) async {
+    /// A placeholder bubble shows the moment the user picks media (M5 UX);
+    /// it swaps to the real message on success or flips to failed on error.
+    /// `caption` rides inside the sealed payload alongside the attachment.
+    func sendAttachment(convID: String, data: Data, name: String, mimeType: String, caption: String? = nil) async {
         guard let conv = store.conversation(id: convID),
               let contact = store.contact(routingID: conv.peerRoutingID),
               let peerBundle = contact.identity,
               !contact.isBlocked else { return }
 
         let blobID = UUID().uuidString
-        do {
-            try await blob.upload(data, blobID: blobID, peer: peerBundle)
-        } catch {
-            // Blob upload is the attachment prerequisite; without it there is
-            // nothing to announce. (Direct chunk streaming is M5 scope.)
-            store.markMessageState(messageID: UUID().uuidString, state: .failed)
-            Haptics.error()
-            return
-        }
-
+        let now = Date().timeIntervalSince1970
         let meta = AttachmentMeta(
             blobID: blobID,
             name: name,
@@ -124,8 +138,47 @@ final class MessageService: ObservableObject {
             size: data.count,
             sha256: attachmentSHA256(data: data, peer: peerBundle, blobID: blobID)
         )
-        let json = (try? JSONEncoder().encode(meta)).flatMap { String(data: $0, encoding: .utf8) }
-        await sendPayload(InnerPayload(attachment: meta), kind: .attachment, convID: convID, text: nil, attachmentJSON: json)
+        let placeholderID = "att-\(blobID)"
+        let placeholder = Message(
+            id: placeholderID,
+            conv: convID,
+            senderRoutingID: myRoutingID,
+            seq: 0, // real seq allocated after upload (ratchet order preserved)
+            ts: now * 1000,
+            kind: .attachment,
+            text: nil,
+            attachmentJSON: (try? JSONEncoder().encode(meta)).flatMap { String(data: $0, encoding: .utf8) },
+            callJSON: nil,
+            direction: "out",
+            state: MessageDeliveryState.sending.rawValue,
+            receivedAt: now
+        )
+        var placeholderMessage = placeholder
+        if let caption, !caption.isEmpty { placeholderMessage.text = caption }
+        store.commitAttachmentPlaceholder(convID: convID, message: placeholderMessage)
+
+        do {
+            try await blob.upload(data, blobID: blobID, peer: peerBundle, progressKey: placeholderID)
+        } catch {
+            // Blob upload is the attachment prerequisite; without it there is
+            // nothing to announce. (Direct chunk streaming is M5 scope.)
+            // os_log (not print) — visible in `log show` for simctl-launched apps.
+            Logger(subsystem: "app.meshage", category: "send")
+                .error("blob upload failed: \(String(describing: error), privacy: .public)")
+            store.markMessageState(messageID: placeholderID, state: .failed)
+            Haptics.error()
+            return
+        }
+
+        var payload = InnerPayload(attachment: meta)
+        if let caption, !caption.isEmpty { payload.text = caption }
+        let captionText = (caption?.isEmpty == false) ? caption : nil
+        await sendPayload(
+            payload, kind: .attachment, convID: convID,
+            text: captionText,
+            attachmentJSON: placeholder.attachmentJSON,
+            replacingPlaceholder: placeholderID
+        )
     }
 
     /// The SHA-256 of the *ciphertext* — what the receiver verifies before decrypting.
@@ -135,7 +188,11 @@ final class MessageService: ObservableObject {
         return Data(CryptoKitSHA256.hash(data: ciphertext)).hexString
     }
 
-    private func sendPayload(_ payload: InnerPayload, kind: Message.Kind, convID: String, text: String?, attachmentJSON: String?) async {
+    private func sendPayload(
+        _ payload: InnerPayload, kind: Message.Kind, convID: String,
+        text: String?, attachmentJSON: String?,
+        replacingPlaceholder placeholderID: String? = nil
+    ) async {
         guard let conv = store.conversation(id: convID),
               let contact = store.contact(routingID: conv.peerRoutingID),
               let peerBundle = contact.identity else { return }
@@ -172,13 +229,15 @@ final class MessageService: ObservableObject {
             kind: kind,
             text: text,
             attachmentJSON: attachmentJSON,
+            callJSON: nil,
             direction: "out",
             state: MessageDeliveryState.sending.rawValue,
             receivedAt: Date().timeIntervalSince1970
         )
         store.commitOutgoing(
             convID: convID, message: message, seq: seq,
-            nextChain: chainKey.base64EncodedString() // store the key we used
+            nextChain: chainKey.base64EncodedString(), // store the key we used
+            replacingPlaceholder: placeholderID
         )
 
         // 3. Direct first, relay fallback (PLAN §3 dialer strategy).
@@ -329,6 +388,8 @@ final class MessageService: ObservableObject {
         switch envelope.type {
         case .msg, .endpoints:
             await handleContentEnvelope(envelope, senderBundle: senderBundle, senderRoutingID: senderRoutingID, contact: contact, via: via)
+        case .call:
+            await handleCallEnvelope(envelope, senderBundle: senderBundle, senderRoutingID: senderRoutingID)
         case .ack:
             store.markMessageState(messageID: envelope.id, state: .sent)
         case .receipt:
@@ -339,6 +400,44 @@ final class MessageService: ObservableObject {
             handleChunk(envelope)
         default:
             break
+        }
+    }
+
+    // MARK: Call signaling (M6)
+
+    /// Decrypt a `.call` envelope and hand it to the call service. Signaling
+    /// has no seq, no ratchet position and no DB row — the call service owns
+    /// all call state, including the call log written once, at call end.
+    private func handleCallEnvelope(_ envelope: Envelope, senderBundle: IdentityPublicBundle, senderRoutingID: String) async {
+        guard let body = envelope.body else { return }
+        guard let signal = try? identity.keystore.openCallSignal(body) else {
+            print("meshage-call: undecryptable call signal from \(senderRoutingID.prefix(8)) — dropped")
+            return
+        }
+        await calls?.handleIncomingSignal(signal, senderBundle: senderBundle, senderRoutingID: senderRoutingID)
+    }
+
+    /// Deliver one call-signaling envelope: direct-first (reusing the message
+    /// dialer, which keeps the live session registered for follow-up signals),
+    /// relay fallback. No ack wait, no outbox, no message-row state — call
+    /// signals are ephemeral (M6).
+    func deliverCallEnvelope(_ envelope: Envelope, contact: Contact) async {
+        if await sendDirect(envelope, contact: contact) != nil { return }
+        guard let relay = relayClient else {
+            print("meshage-call: no relay client — signal undelivered")
+            return
+        }
+        if relayState != .connected {
+            relay.connect()
+            for _ in 0..<20 {
+                if relayState == .connected { break }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+        do {
+            try await relay.route(envelope)
+        } catch {
+            print("meshage-call: relay signal delivery failed: \(error)")
         }
     }
 
@@ -397,6 +496,7 @@ final class MessageService: ObservableObject {
             attachmentJSON: payload.attachment.flatMap {
                 (try? JSONEncoder().encode($0)).flatMap { String(data: $0, encoding: .utf8) }
             },
+            callJSON: nil,
             direction: "in",
             state: "delivered",
             receivedAt: now

@@ -62,6 +62,25 @@ back to relays, with end-to-end security completely unaffected — the app
 degrades gracefully and surfaces the state (`relayed`), rather than failing
 (PLAN §12 risk 6). This is documented in onboarding, not hidden.
 
+## Calls per network mode (M6)
+
+Signaling always rides the message transport above (direct-first, relay
+fallback — [protocol-spec.md §16](protocol-spec.md#16-call-signaling-m6)).
+Media is separate: WebRTC ICE over UDP, with the compose stack's coturn
+available for STUN and TURN.
+
+| Network layer | Call media path | Notes |
+|---|---|---|
+| `lan` | direct UDP on the local network | Best quality; no server involvement beyond signaling |
+| `tailnet` / `netbird` / `wireguard` | direct UDP over the overlay interface | Interface IPs surface as ICE host candidates; no TURN needed |
+| `public` (port-forwarded) | direct UDP | Port-forwarded listener helps signaling; ICE still needs an open UDP path or TURN |
+| Relay-only (both sides hard-NATed) | TURN relay (coturn in the compose stack) | Media rides TURN as SRTP ciphertext; no TURN configured → call connects but has no media |
+
+The iOS one-active-VPN reality applies unchanged: calls are direct when both
+contacts share a layer, TURN-relayed otherwise. DTLS media keys are bound to
+the pinned identity via the signed signaling envelope (M6 D3) — the mode is
+invisible to that guarantee.
+
 ## Endpoint churn
 
 Mesh IPs change on re-joins and new networks. Handling (PLAN §3/§5):

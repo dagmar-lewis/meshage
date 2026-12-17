@@ -1,5 +1,6 @@
 import MeshCore
 import Foundation
+import OSLog
 
 /// Connection state to a relay, surfaced in UI.
 enum RelayConnectionState: Equatable {
@@ -35,8 +36,16 @@ final class RelayClient: ObservableObject {
 
     // MARK: Connection lifecycle
 
+    /// Auto-reconnect bookkeeping. iOS suspends backgrounded apps within
+    /// seconds and kills the socket — without a retry the app stays offline
+    /// until manually relaunched (observed live: phones "sending" into a dead
+    /// socket). Manual `disconnect()` cancels any pending retry.
+    private var reconnectTask: Task<Void, Never>?
+    private var reconnectAttempts = 0
+
     func connect() {
         guard state != .connected, state != .connecting else { return }
+        reconnectTask?.cancel()
         state = .connecting
 
         var components = URLComponents(url: relayURL, resolvingAgainstBaseURL: false)!
@@ -59,11 +68,32 @@ final class RelayClient: ObservableObject {
     }
 
     func disconnect() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
         receiveLoop?.cancel()
         receiveLoop = nil
         task?.cancel(with: .normalClosure, reason: nil)
         task = nil
         state = .idle
+    }
+
+    /// Schedule bounded auto-reconnect after an unexpected drop (not after a
+    /// manual disconnect). Backoff 2s, 4s, 8s, 16s, then gives up until the
+    /// next foreground (`MessageService.ensureConnected`).
+    private func scheduleReconnect() {
+        guard reconnectAttempts < 5 else {
+            print("meshage-relay: giving up auto-reconnect until next foreground")
+            return
+        }
+        let delay = Int(pow(2.0, Double(reconnectAttempts))) * 2
+        reconnectAttempts += 1
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            print("meshage-relay: auto-reconnect attempt \(self?.reconnectAttempts ?? 0)")
+            self?.connect()
+        }
     }
 
     private func authenticateThenPump() async {
@@ -90,6 +120,7 @@ final class RelayClient: ObservableObject {
             print("meshage-relay: signed hello sent")
 
             state = .connected
+            reconnectAttempts = 0
 
             // 3. Pull the inbox, then live-pump forever.
             try await fetch()
@@ -110,7 +141,16 @@ final class RelayClient: ObservableObject {
         } catch {
             print("meshage-relay: connection failed: \(error)")
             state = .failed(error.localizedDescription)
-            disconnect()
+            // Unexpected drop (socket killed by iOS suspension, relay restart,
+            // auth rejection): tear the socket down WITHOUT cancelling pending
+            // reconnects, then retry with backoff. `self.` — the local `task`
+            // shadow above is the captured connection, not the property.
+            self.receiveLoop = nil
+            self.task?.cancel(with: .normalClosure, reason: nil)
+            self.task = nil
+            self.session?.invalidateAndCancel()
+            self.session = nil
+            scheduleReconnect()
         }
     }
 
@@ -170,8 +210,16 @@ final class RelayClient: ObservableObject {
         try await sendEnvelope(env)
     }
 
-    /// Upload an (already client-encrypted) blob; returns the blob id.
-    func putBlob(id: String, data: Data) async throws {
+    /// Dedicated session for blob uploads — the delegate reports send progress
+    /// (plain `data(for:)` has no upload progress).
+    private lazy var blobSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        return URLSession(configuration: config, delegate: BlobUploadProgressDelegate.shared, delegateQueue: nil)
+    }()
+
+    /// Upload an (already client-encrypted) blob; `progress` receives
+    /// (totalBytesSent, totalBytesExpected) as the body streams out.
+    func putBlob(id: String, data: Data, progress: (@Sendable (Int64, Int64) -> Void)? = nil) async throws {
         var components = URLComponents(url: relayURL, resolvingAgainstBaseURL: false)!
         components.path = "/blob/\(id)"
         guard let url = components.url else { return }
@@ -183,10 +231,24 @@ final class RelayClient: ObservableObject {
         request.setValue(ks.publicBundle.base64, forHTTPHeaderField: "X-Chat-Sender")
         let sig = try ks.sign(Data("PUT:\(id)".utf8))
         request.setValue(sig.base64EncodedString(), forHTTPHeaderField: "X-Chat-Sig")
-        request.httpBody = data
 
-        let (_, response) = try await URLSession.shared.data(for: request)
+        Logger(subsystem: "app.meshage", category: "send")
+            .info("blob PUT starting (\(data.count, privacy: .public) bytes ciphertext)")
+
+        // Upload from a file so URLSession streams with progress callbacks.
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meshage-blob-\(id)")
+        try data.write(to: tmp, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        if let progress {
+            BlobUploadProgressDelegate.shared.register(handler: progress, for: url)
+        }
+        let (_, response) = try await blobSession.upload(for: request, fromFile: tmp)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            Logger(subsystem: "app.meshage", category: "send")
+                .error("blob upload rejected, status \(status, privacy: .public)")
             throw MeshCoreError.cryptoFailure("blob upload rejected")
         }
     }
@@ -203,6 +265,27 @@ final class RelayClient: ObservableObject {
     }
 
     // MARK: Plumbing
+
+    /// Routes per-task upload progress to registered handlers (keyed by URL —
+    /// `taskIdentifier` isn't known before the task starts).
+    final class BlobUploadProgressDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        static let shared = BlobUploadProgressDelegate()
+        private var handlers: [URL: @Sendable (Int64, Int64) -> Void] = [:]
+        private let lock = NSLock()
+
+        func register(handler: @escaping @Sendable (Int64, Int64) -> Void, for url: URL) {
+            lock.withLock { handlers[url] = handler }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64, totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
+            let handler = lock.withLock { handlers[task.originalRequest?.url ?? URL(fileURLWithPath: "/")] }
+            handler?(totalBytesSent, totalBytesExpectedToSend)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+            lock.withLock { handlers.removeValue(forKey: task.originalRequest?.url ?? URL(fileURLWithPath: "/")) }
+        }
+    }
 
     private func receiveOnce(_ task: URLSessionWebSocketTask) async throws -> Envelope {
         let message: URLSessionWebSocketTask.Message = try await withCheckedThrowingContinuation { cont in

@@ -100,6 +100,9 @@ struct Message: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
         case attachment
         case receipt
         case endpointUpdate = "endpoint-update"
+        /// A ended call lives in the conversation timeline (M6): missed,
+        /// declined, completed with duration — see `CallLog`.
+        case callLog = "call-log"
     }
 
     var id: String
@@ -112,6 +115,8 @@ struct Message: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
     var kind: Kind
     var text: String?
     var attachmentJSON: String?
+    /// Structured call-log payload for `.callLog` rows (M6); nil otherwise.
+    var callJSON: String?
     /// "in" | "out"
     var direction: String
     /// MessageDeliveryState raw for out; "delivered"/"read" for in.
@@ -123,6 +128,9 @@ struct Message: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
     var attachmentMeta: AttachmentMeta? {
         attachmentJSON.flatMap { Data($0.utf8) }.flatMap { try? JSONDecoder().decode(AttachmentMeta.self, from: $0) }
     }
+    var callLog: CallLog? {
+        callJSON.flatMap { Data($0.utf8) }.flatMap { try? JSONDecoder().decode(CallLog.self, from: $0) }
+    }
 
     enum Columns {
         static let id = Column(CodingKeys.id)
@@ -133,9 +141,41 @@ struct Message: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
         static let kind = Column(CodingKeys.kind)
         static let text = Column(CodingKeys.text)
         static let attachmentJSON = Column(CodingKeys.attachmentJSON)
+        static let callJSON = Column(CodingKeys.callJSON)
         static let direction = Column(CodingKeys.direction)
         static let state = Column(CodingKeys.state)
         static let receivedAt = Column(CodingKeys.receivedAt)
+    }
+}
+
+/// Local record of one ended 1:1 call (M6), stored in `Message.callJSON`.
+/// Never sent on the wire — each side writes its own entry at call end.
+struct CallLog: Codable, Equatable {
+    enum State: String, Codable {
+        /// Connected; both sides hung up after media flowed.
+        case completed
+        /// Incoming call that was never answered (ring timeout / caller cancel).
+        case missed
+        /// Someone declined: the caller sees this when the peer rejects or
+        /// answers busy; the declining side also writes `.declined`.
+        case declined
+        /// Outgoing call that never reached the peer (offline / no answer).
+        case unavailable
+        /// Media or signaling failed mid-call.
+        case failed
+    }
+
+    /// Audio-only vs video call, for the bubble icon.
+    var video: Bool
+    var state: State
+    /// Connected duration (0 when never connected).
+    var durationMs: Int64
+
+    var durationText: String {
+        let totalSeconds = Int(durationMs / 1000)
+        let minutes = totalSeconds / 60
+        let seconds = totalSeconds % 60
+        return String(format: "%d:%02d", minutes, seconds)
     }
 }
 

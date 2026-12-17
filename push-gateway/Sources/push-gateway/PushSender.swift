@@ -16,10 +16,23 @@ enum PushDeliveryError: Error, Equatable {
     case transport(String)
 }
 
-/// Sends one content-free "new message" push (PLAN §8). Implementations must
-/// throw `PushDeliveryError.unregistered` when APNs says the token is dead.
+/// Which of the two content-free pushes to send (PLAN §8, M6).
+/// Alert wakes a killed app to fetch queued mail; VoIP wakes it for an
+/// incoming call (Apple requires PushKit VoIP + CallKit reporting — M6 D5).
+enum PushKind: String, Sendable, CaseIterable {
+    case alert
+    case voip = "voip"
+
+    /// Decode a wire-supplied kind string; unknown/absent = alert (v1 compat).
+    static func parse(_ raw: String?) -> PushKind {
+        PushKind(rawValue: raw?.lowercased() ?? "") ?? .alert
+    }
+}
+
+/// Sends one content-free push. Implementations must throw
+/// `PushDeliveryError.unregistered` when APNs says the token is dead.
 protocol PushSender: Sendable {
-    func send(routingID: String, token: String) async throws
+    func send(routingID: String, token: String, kind: PushKind) async throws
 }
 
 /// Default sender when the APNS_* env vars are unset: logs and succeeds, so
@@ -27,12 +40,13 @@ protocol PushSender: Sendable {
 struct LoggingPushSender: PushSender {
     let logger: Logger
 
-    func send(routingID: String, token: String) async throws {
+    func send(routingID: String, token: String, kind: PushKind) async throws {
         logger.info(
             "push (logging-only; APNS_* not configured)",
             metadata: [
                 "routingID": .string(routingID),
                 "tokenPrefix": .string(String(token.prefix(8))),
+                "kind": .string(kind.rawValue),
             ]
         )
     }
@@ -67,11 +81,11 @@ final class APNsPushSender: PushSender, @unchecked Sendable {
         self.logger = logger
     }
 
-    func send(routingID: String, token: String) async throws {
+    func send(routingID: String, token: String, kind: PushKind) async throws {
         let request = APNSRequest(
-            message: PushPayloads.newMessage(),
+            message: kind == .voip ? PushPayloads.incomingCall() : PushPayloads.newMessage(),
             deviceToken: token,
-            pushType: .alert,
+            pushType: kind == .voip ? .voIP : .alert,
             expiration: .immediately,
             priority: .immediately,
             apnsID: nil,
@@ -91,10 +105,10 @@ final class APNsPushSender: PushSender, @unchecked Sendable {
     }
 }
 
-/// The single content-free payload this gateway ever sends (PLAN §8):
-/// alert + `content-available: 1` so a killed app wakes and background-pulls
-/// from its relay. It carries NO message content — the body is fixed copy,
-/// not data.
+/// The only payloads this gateway ever sends (PLAN §8, M6 D5): both are
+/// content-free — fixed copy, no user data. The alert wakes a killed app to
+/// background-pull from its relay; the VoIP push carries only `sound`
+/// (CallKit renders the incoming-call UI — alert text is forbidden there).
 enum PushPayloads {
     /// Root-level `aps` payload: alert (title/body) + sound + background flag.
     struct NewMessageAPS: APNSMessage {
@@ -117,6 +131,21 @@ enum PushPayloads {
         let aps: APS
     }
 
+    /// Root-level `aps` payload for VoIP: sound only, no alert, no badge —
+    /// everything user-visible comes from CallKit after the app fetches its
+    /// relay inbox.
+    struct IncomingCallAPS: APNSMessage {
+        struct APS: Encodable, Sendable {
+            let sound: APNSAlertNotificationSound
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case aps
+        }
+
+        let aps: APS
+    }
+
     /// Title "New message", body "Open to fetch", default sound,
     /// `content-available: 1`, and no custom data fields.
     static func newMessage() -> NewMessageAPS {
@@ -127,5 +156,10 @@ enum PushPayloads {
                 contentAvailable: 1
             )
         )
+    }
+
+    /// Sound-only VoIP push (push type `voIP` is chosen by the sender).
+    static func incomingCall() -> IncomingCallAPS {
+        IncomingCallAPS(aps: .init(sound: .default))
     }
 }

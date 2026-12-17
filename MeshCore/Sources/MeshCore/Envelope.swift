@@ -14,6 +14,10 @@ public enum ChatProtocol {
 
     /// Chunk size for attachments on the wire (~256 KiB before base64).
     public static let chunkSize: Int = 256 * 1024
+
+    /// Offers older than this are dropped and logged as missed calls — an
+    /// offline peer waking late from a relay inbox must not ring a stale call.
+    public static let staleCallSeconds: Int = 60
 }
 
 /// The envelope types on the wire (PLAN §5). One JSON envelope per WebSocket message.
@@ -35,6 +39,10 @@ public enum EnvelopeType: String, Codable, Sendable, CaseIterable {
     case chunk
     /// Signed endpoint-update envelope (endpoint churn handling, PLAN §3).
     case endpoints
+    /// E2E-encrypted call-signaling envelope (offer/answer/ICE/hangup, M6).
+    /// Like `.msg` this is opaque ciphertext to relays, but it never touches
+    /// the message hash ratchet or conversation sequence numbers.
+    case call
 }
 
 /// One wire envelope. JSON UTF-8, binary fields base64.

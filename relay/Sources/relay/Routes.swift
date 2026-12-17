@@ -1,6 +1,7 @@
 import MeshCore
 import Foundation
 import Logging
+import NIOCore
 import Vapor
 
 /// Service container shared by routes, the WebSocket hub and the cleanup job.
@@ -132,7 +133,11 @@ func routes(_ app: Application, services: RelayServices) throws {
         guard await services.registrations.isRegistered(Fingerprint.routingID(for: bundle)) else {
             throw Abort(.forbidden, reason: "sender is not a registered identity")
         }
-        guard let data = req.body.data.map({ Data($0.readableBytesView) }) else {
+        // Body collection happens before the handler, capped by
+        // `app.routes.defaultMaxBodySize` (raised to the blob limit in
+        // entry.swift — Vapor's 16 KiB default 413'd every real photo).
+        services.logger.debug("blob PUT: body buffered, max=\(services.config.maxBlobBytes)")
+        guard let data = req.body.data.map({ Data($0.readableBytesView) }), !data.isEmpty else {
             throw Abort(.badRequest, reason: "empty blob body")
         }
         do {

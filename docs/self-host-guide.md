@@ -182,6 +182,36 @@ Matrix homeservers without Sygnal (PLAN §8). To skip: leave the APNs block in
 `.env` as placeholders, comment out the `AuthKey.p8` mount line in
 `docker-compose.yml`, and remove the `push-gateway` service if you prefer.
 
+## Calls (STUN/TURN, coturn)
+
+Voice/video calls (M6) connect peer-to-peer over SRTP whenever the two
+devices can reach each other: same LAN, a WireGuard overlay (Tailscale,
+NetBird), or any direct path ICE finds. When neither side can receive inbound
+UDP, calls need a **TURN relay** — the compose stack ships one (coturn).
+
+What the operator configures in `deploy/.env`:
+
+| Var | Value |
+|---|---|
+| `TURN_REALM` | conventionally your domain, e.g. `chat.example.com` |
+| `CALL_TURN_USERNAME` / `CALL_TURN_PASSWORD` | static long-term TURN credentials — generate separately (`openssl rand -hex 16`) |
+
+Firewall: **3478/tcp+udp** (STUN/TURN listener) and **49160–49200/udp** (TURN
+allocation range). On a VPS with a directly-attached public IP, coturn
+autodetects its address; on a NATed host (Options B/C), override the coturn
+`command` in `docker-compose.yml` to add
+`--external-ip=<public-ip>/<private-ip>`.
+
+Then tell each app: Settings → Calls → TURN relay, enter
+`turn:<your-domain>:3478` plus the username/password. STUN needs no app
+configuration — the app derives `stun:<relay-host>:3478` from the relay URL.
+
+**Privacy note**: media through TURN is SRTP ciphertext end-to-end; the relay
+operator (like the message relay) never sees plaintext. TURN credentials
+exist only to prevent your server becoming an open relay — they grant no
+access to call content. If you skip coturn entirely, calls still work on LAN
+and overlays; only hard-NAT-only paths lose media.
+
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |
@@ -194,6 +224,7 @@ Matrix homeservers without Sygnal (PLAN §8). To skip: leave the APNs block in
 | Messages not arriving offline | inbox full (`RELAY_MAX_INBOX=500`) or TTL elapsed (`RELAY_TTL_DAYS`) | raise caps in `.env` and restart; both defaults per PLAN §7/§13 |
 | Relay returns 429s | per-identity daily limit hit (`RELAY_DAILY_MESSAGE_LIMIT=5000`) | expected abuse control; raise only if you operate for many users |
 | Funnel command fails | Funnel not approved / HTTPS certs not enabled in admin console | complete both toggles in the Tailscale admin console (Option B step 2) |
+| Calls connect but no audio/video | both sides behind hard NATs, no TURN reachable | open 3478/udp + 49160–49200/udp; check TURN creds in app Settings → Calls; NATed hosts need `--external-ip` |
 | Relay disk grows | blobs accumulate faster than TTL cleanup | check `docker compose -f deploy/docker-compose.yml logs relay`; lower `RELAY_TTL_DAYS` or `RELAY_MAX_BLOB_BYTES` |
 
 ## Backup and restore

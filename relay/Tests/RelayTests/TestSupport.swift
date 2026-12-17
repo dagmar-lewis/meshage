@@ -89,15 +89,19 @@ actor MockClientSocket: ClientSocket {
     }
 }
 
-/// Push-hook double that records which routing IDs were notified.
+/// Push-hook double that records which routing IDs were notified (and why).
 actor RecordingPushNotifier: PushNotifying {
-    private var notified: [String] = []
+    private var notified: [(String, PushNotifyKind)] = []
 
-    func notifyOffline(routingID: String) async {
-        notified.append(routingID)
+    func notifyOffline(routingID: String, kind: PushNotifyKind) async {
+        notified.append((routingID, kind))
     }
 
-    var recorded: [String] {
+    var recorded: [(String, PushNotifyKind)] {
         notified
+    }
+
+    var routingIDs: [String] {
+        notified.map(\.0)
     }
 }

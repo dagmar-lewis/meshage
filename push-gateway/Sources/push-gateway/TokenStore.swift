@@ -2,8 +2,13 @@ import Foundation
 
 /// One identity's registered device tokens (PLAN §8 token registry).
 struct DeviceRegistration: Codable, Sendable, Equatable {
-    /// APNs device tokens (hex strings).
+    /// APNs *alert* device tokens (hex strings) — the remote-notification
+    /// pushes from PLAN §8.
     var tokens: [String]
+    /// PushKit *VoIP* device tokens (M6 D5). A separate token namespace —
+    /// PushKit hands out different tokens than regular APNs registration.
+    /// Optional so pre-calls `tokens.json` files keep decoding.
+    var voipTokens: [String]?
     /// Last time any token was (re)registered for this identity.
     var lastSeen: Date
 }
@@ -22,30 +27,47 @@ actor TokenStore {
         file = dataDir.appendingPathComponent("tokens.json")
     }
 
-    /// Upsert one (routingID, token) mapping.
-    func upsert(routingID: String, token: String, at now: Date = Date()) throws {
+    /// Upsert one (routingID, token) mapping under the given push kind.
+    func upsert(routingID: String, token: String, kind: PushKind = .alert, at now: Date = Date()) throws {
         loadIfNeeded()
-        var registration = registrations[routingID] ?? DeviceRegistration(tokens: [], lastSeen: now)
-        if !registration.tokens.contains(token) {
-            registration.tokens.append(token)
+        var registration = registrations[routingID] ?? DeviceRegistration(tokens: [], voipTokens: nil, lastSeen: now)
+        switch kind {
+        case .alert:
+            if !registration.tokens.contains(token) {
+                registration.tokens.append(token)
+            }
+        case .voip:
+            var voip = registration.voipTokens ?? []
+            if !voip.contains(token) {
+                voip.append(token)
+            }
+            registration.voipTokens = voip
         }
         registration.lastSeen = now
         registrations[routingID] = registration
         try persist()
     }
 
-    /// All tokens for an identity (empty when unknown).
-    func tokens(for routingID: String) -> [String] {
+    /// All tokens for an identity and push kind (empty when unknown).
+    func tokens(for routingID: String, kind: PushKind = .alert) -> [String] {
         loadIfNeeded()
-        return registrations[routingID]?.tokens ?? []
+        guard let registration = registrations[routingID] else { return [] }
+        return kind == .voip ? (registration.voipTokens ?? []) : registration.tokens
     }
 
     /// Remove one token (e.g. APNs reported it unregistered).
-    func remove(routingID: String, token: String) throws {
+    func remove(routingID: String, token: String, kind: PushKind = .alert) throws {
         loadIfNeeded()
         guard var registration = registrations[routingID] else { return }
-        registration.tokens.removeAll { $0 == token }
-        if registration.tokens.isEmpty {
+        switch kind {
+        case .alert:
+            registration.tokens.removeAll { $0 == token }
+        case .voip:
+            registration.voipTokens?.removeAll { $0 == token }
+        }
+        let alertEmpty = registration.tokens.isEmpty
+        let voipEmpty = (registration.voipTokens ?? []).isEmpty
+        if alertEmpty && voipEmpty {
             registrations.removeValue(forKey: routingID)
         } else {
             registrations[routingID] = registration

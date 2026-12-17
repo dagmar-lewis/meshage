@@ -44,6 +44,12 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    NavigationLink(value: "calls") {
+                        HStack {
+                            Label("Calls", systemImage: "phone.connection")
+                                .foregroundStyle(Palette.textPrimary)
+                        }
+                    }
                     NavigationLink(value: "blocked") {
                         HStack {
                             Label("Blocked users", systemImage: "hand.raised")
@@ -71,6 +77,7 @@ struct SettingsView: View {
                 case "identity": IdentitySettingsView()
                 case "relay": RelaySettingsView()
                 case "endpoints": EndpointsSettingsView()
+                case "calls": CallSettingsView()
                 case "blocked": BlockedUsersView()
                 default: EmptyView()
                 }
@@ -293,6 +300,68 @@ struct EndpointsSettingsView: View {
     private func save() {
         let data = (try? JSONEncoder().encode(endpoints)) ?? Data()
         UserDefaults.standard.set(String(data: data, encoding: .utf8) ?? "[]", forKey: "identity.endpoints")
+    }
+}
+
+/// Call network settings (M6 D4): STUN derives from your relay by default;
+/// TURN is optional and only needed when both callers sit behind hard NATs.
+struct CallSettingsView: View {
+    @EnvironmentObject private var store: ChatStore
+    @State private var turnURL = ""
+    @State private var turnUsername = ""
+    @State private var turnPassword = ""
+
+    var body: some View {
+        List {
+            Section {
+                LabeledRow(label: "STUN", value: stunSummary)
+            } header: {
+                Text("STUN (automatic)")
+            } footer: {
+                Text("Derived from your relay host (port 3478) — the self-host stack ships a STUN/TURN server. Works with no configuration for direct and overlay networks.")
+            }
+
+            Section {
+                TextField("turn:relay.example.com:3478", text: $turnURL)
+                    .keyboardType(.URL)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .font(.system(size: 14, design: .monospaced))
+                TextField("Username", text: $turnUsername)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .font(.system(size: 14, design: .monospaced))
+                SecureField("Password", text: $turnPassword)
+                    .font(.system(size: 14, design: .monospaced))
+                Button("Save") {
+                    let url = turnURL.trimmingCharacters(in: .whitespaces)
+                    let user = turnUsername.trimmingCharacters(in: .whitespaces)
+                    store.setSetting("call.turnURL", url.isEmpty ? nil : url)
+                    store.setSetting("call.turnUsername", user.isEmpty ? nil : user)
+                    store.setSetting("call.turnCredential", turnPassword.isEmpty ? nil : turnPassword)
+                }
+            } header: {
+                Text("TURN relay (optional)")
+            } footer: {
+                Text("Only needed when both sides are behind restrictive NATs and no direct path exists. Values come from your relay operator (see the self-host guide). Calls are end-to-end encrypted; a TURN relay only ever sees encrypted media.")
+            }
+        }
+        .background(Palette.background)
+        .scrollContentBackground(.hidden)
+        .navigationTitle("Calls")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            turnURL = store.setting("call.turnURL") ?? ""
+            turnUsername = store.setting("call.turnUsername") ?? ""
+            turnPassword = store.setting("call.turnCredential") ?? ""
+        }
+    }
+
+    private var stunSummary: String {
+        if let relayURL = store.setting("relay.url"), let url = URL(string: relayURL), let host = url.host {
+            return "stun:\(host):3478"
+        }
+        return "Direct connections only"
     }
 }
 

@@ -65,7 +65,7 @@ func routes(_ app: Application, services: GatewayServices) throws {
             throw Abort(.badRequest, reason: "token must be a non-empty hex string")
         }
         do {
-            try await services.tokens.upsert(routingID: body.routingID, token: body.token)
+            try await services.tokens.upsert(routingID: body.routingID, token: body.token, kind: PushKind.parse(body.kind))
             return RegisterAckResponse(ok: true)
         } catch {
             throw Abort(.internalServerError, reason: "token registry write failed")
@@ -85,19 +85,20 @@ func routes(_ app: Application, services: GatewayServices) throws {
         guard isValidRoutingID(body.routingID) else {
             throw Abort(.badRequest, reason: "routingID must be 64-char hex")
         }
-        let tokens = await services.tokens.tokens(for: body.routingID)
+        let kind = PushKind.parse(body.kind)
+        let tokens = await services.tokens.tokens(for: body.routingID, kind: kind)
         var sent = 0
         for token in tokens {
             do {
-                try await services.sender.send(routingID: body.routingID, token: token)
+                try await services.sender.send(routingID: body.routingID, token: token, kind: kind)
                 sent += 1
             } catch PushDeliveryError.unregistered {
                 // Token is dead — prune it (PLAN §8).
                 services.logger.info(
                     "pruning unregistered token",
-                    metadata: ["routingID": .string(body.routingID)]
+                    metadata: ["routingID": .string(body.routingID), "kind": .string(kind.rawValue)]
                 )
-                try? await services.tokens.remove(routingID: body.routingID, token: token)
+                try? await services.tokens.remove(routingID: body.routingID, token: token, kind: kind)
             } catch {
                 services.logger.warning(
                     "push send failed",
@@ -140,6 +141,8 @@ struct GatewayHealthResponse: Content {
 struct PushRegisterRequest: Codable {
     let routingID: String
     let token: String
+    /// `"alert"` (default) or `"voip"` (PushKit token, M6).
+    let kind: String?
 }
 
 struct RegisterAckResponse: Content {
@@ -149,6 +152,8 @@ struct RegisterAckResponse: Content {
 struct PushHookRequest: Codable {
     let routingID: String
     let relayURL: String?
+    /// `"alert"` (default) or `"voip"` (incoming call, M6).
+    let kind: String?
 }
 
 struct PushResultResponse: Content {

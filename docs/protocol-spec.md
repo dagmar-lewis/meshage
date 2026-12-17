@@ -56,6 +56,7 @@ these imply ([threat-model.md](threat-model.md)).
 | `fetch` | no | client → relay only | pull queued envelopes from the relay inbox |
 | `chunk` | yes | yes | attachment chunk (`BlobChunk` in `body`) — also uploaded to the relay blob store via `PUT /blob/:id` (§10) |
 | `endpoints` | yes | yes | signed endpoint-update mailbox envelope (§11) |
+| `call` | yes | yes | E2E-encrypted call signaling (§16) — opaque to relays like `msg` |
 
 The direct-only types exist because the relay path cannot carry stateless
 transports semantics: a relay delivers to an offline peer hours later, where
@@ -351,7 +352,9 @@ Not an envelope type — an HTTP side channel, content-free (PLAN §8):
 The ping carries no plaintext, no sender identity, no content metadata; the
 woken app pulls from its relay and decrypts in background. Self-hosters
 without the gateway get delivery on app-open only (documented tradeoff,
-[self-host-guide.md](self-host-guide.md)).
+[self-host-guide.md](self-host-guide.md)). M6 adds a second, *separate*
+PushKit VoIP token under kind `"voip"` — the wake-up for incoming calls is a
+sound-only VoIP push (CallKit renders the call UI), still content-free.
 
 ## 15. Upgrade paths (explicitly not v1)
 
@@ -363,3 +366,36 @@ without the gateway get delivery on app-open only (documented tradeoff,
 
 Any of these ships as a `v` bump or new `InnerPayload` kinds — relays need no
 change, since everything above the envelope is opaque to them.
+
+## 16. Call signaling (M6)
+
+1:1 calls only. Signaling rides the same envelope/transport layer as `msg`
+(direct-first dialer, relay inbox when offline), with deliberate differences:
+
+- **Envelope type `call`**, body = base64 `SealedBody` HPKE-sealed in the
+  dedicated context `meshage/<v>/call` — *not* the message context. Call
+  signals allocate no `seq`, never touch the hash ratchet, and create no
+  relay-visible distinction: a relay routes `call` exactly like `msg`
+  (signature check, limits, live-or-inbox, push hook).
+- **Payload** (`CallSignal`): `callID` (UUID, stable per call), `kind`
+  (`offer | answer | ice | hangup | reject | busy`), `media.video`, sender
+  `ts` (ms), and for `offer`/`answer`: `sdp` (ICE gathering complete —
+  non-trickle v1) plus `dtls` (see below). Offers older than 60 s are dropped
+  and logged as missed — an offline peer must not ring a stale call.
+- **Identity-bound media keys**: each side extracts the DTLS-SRTP certificate
+  fingerprint of its own SDP and puts it in the *signed* signal (`dtls`);
+  the receiver verifies every `a=fingerprint` line of the received SDP
+  matches that authenticated value before connecting. A mismatch aborts the
+  call. This binds the WebRTC DTLS handshake to the pinned P-256 identity —
+  the media-path analogue of SPKI-pinned TLS (§8): relays and TURN see only
+  SRTP ciphertext, and an active signaling MITM cannot inject media keys.
+- **Wake-up**: the relay's push hook fires with kind `voip` for queued `call`
+  envelopes (§14); the woken app fetches the inbox, decrypts the offer, and
+  reports the call to CallKit.
+- **Wire compatibility**: clients that predate M6 drop unknown envelope types
+  (their receive loops tolerate undecodable frames on the relay path), and
+  the envelope `v` stays 1 — no version bump.
+- **Upgrade path**: per-frame E2E encryption (`RTCFrameCryptor` with keys
+  derived from the pairwise session) can tighten DTLS-SRTP to full frame
+  authentication later; the signaling envelope already carries everything
+  needed to distribute those keys.

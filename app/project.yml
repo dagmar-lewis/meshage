@@ -11,6 +11,11 @@ packages:
   GRDB:
     url: https://github.com/groue/GRDB.swift
     from: 7.0.0
+  # Prebuilt libwebrtc (M159) for 1:1 voice/video calls (M6). Media never
+  # touches MeshCore — signaling types there stay pure Swift.
+  WebRTC:
+    url: https://github.com/stasel/WebRTC
+    from: 159.0.0
 
 targets:
   Meshage:
@@ -21,6 +26,7 @@ targets:
     dependencies:
       - package: MeshCore
       - package: GRDB
+      - package: WebRTC
     info:
       path: Support/Info.plist
       properties:
@@ -33,15 +39,18 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         ITSAppUsesNonExemptEncryption: false
-        NSLocalNetworkUsageDescription: "Meshage finds nearby contacts on your Wi-Fi to deliver messages directly between devices, without any server."
+        NSLocalNetworkUsageDescription: "Meshage finds nearby contacts on your Wi-Fi to deliver messages and place calls directly between devices, without any server."
         NSBonjourServices:
           - "_chat._tcp"
-        NSCameraUsageDescription: "Scan a contact card QR code to add someone securely."
+        NSCameraUsageDescription: "Scan a contact card QR code to add someone securely, and send video during calls."
+        NSMicrophoneUsageDescription: "Meshage calls are end-to-end encrypted; the microphone is used only for call audio."
         BGTaskSchedulerPermittedIdentifiers:
           - "app.meshage.refresh"
         UIBackgroundModes:
           - fetch
           - remote-notification
+          - voip
+          - audio
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.meshage

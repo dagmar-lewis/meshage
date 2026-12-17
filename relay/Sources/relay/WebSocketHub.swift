@@ -224,14 +224,15 @@ actor WebSocketHub {
                 await socket.send(data)
             }
 
-        case .msg, .chunk, .endpoints:
+        case .msg, .chunk, .endpoints, .call:
             await route(envelope, raw: raw, senderRoutingID: senderRoutingID, socket: socket)
         }
     }
 
-    /// Route one msg/chunk/endpoints envelope: verify signature, enforce
+    /// Route one msg/chunk/endpoints/call envelope: verify signature, enforce
     /// limits, deliver live to a connected recipient or enqueue + fire the
-    /// push hook (PLAN §7/§8).
+    /// push hook (PLAN §7/§8). Call signaling (M6) rides the same opaque-
+    /// ciphertext path — relays never learn it is a call, only its size.
     private func route(
         _ envelope: Envelope,
         raw: Data,
@@ -262,13 +263,18 @@ actor WebSocketHub {
 
         // Live delivery: send the frame verbatim to the recipient's socket.
         if let targetSessionID = byRoutingID[recipient], let target = sessions[targetSessionID] {
+            logger.debug("routing envelope live", metadata: [
+                "type": .string(envelope.type.rawValue),
+                "from": .string(String(senderRoutingID.prefix(16))),
+                "to": .string(String(recipient.prefix(16))),
+            ])
             await target.socket.send(raw)
             return
         }
 
         // Offline: queue into the recipient inbox (quota-capped), then fire
         // the content-free push hook — only when queueing, never when live
-        // delivering (PLAN §8).
+        // delivering (PLAN §8). Calls wake the device with a VoIP push (M6).
         do {
             try await inbox.enqueue(
                 routingID: recipient,
@@ -283,7 +289,12 @@ actor WebSocketHub {
             await sendError(socket, .badEnvelope, detail: "could not queue envelope")
             return
         }
-        await push.notifyOffline(routingID: recipient)
+        await push.notifyOffline(routingID: recipient, kind: envelope.type == .call ? .voip : .alert)
+        logger.debug("envelope queued for offline recipient", metadata: [
+            "type": .string(envelope.type.rawValue),
+            "from": .string(String(senderRoutingID.prefix(16))),
+            "to": .string(String(recipient.prefix(16))),
+        ])
     }
 
     private func sendError(_ socket: any ClientSocket, _ code: RelayErrorFrame, detail: String = "") async {

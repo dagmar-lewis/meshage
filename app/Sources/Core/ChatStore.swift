@@ -214,6 +214,13 @@ final class ChatStore: ObservableObject {
 
     /// Commit an outgoing message after sealing.
     func commitOutgoing(convID: String, message: Message, seq: Int, nextChain: String) {
+        commitOutgoing(convID: convID, message: message, seq: seq, nextChain: nextChain, replacingPlaceholder: nil)
+    }
+
+    /// Commit an outgoing message, optionally replacing a placeholder row that
+    /// was shown optimistically while the attachment uploaded (single write —
+    /// observers see placeholder → real swap atomically, no flicker).
+    func commitOutgoing(convID: String, message: Message, seq: Int, nextChain: String, replacingPlaceholder placeholderID: String?) {
         do {
             try database.dbWriter.write { db in
                 guard var conv = try Conversation.fetchOne(db, key: convID) else { return }
@@ -231,10 +238,25 @@ final class ChatStore: ObservableObject {
                     lastError: nil
                 )
                 try outbox.save(db)
+                if let placeholderID {
+                    _ = try Message.filter { $0.id == placeholderID }.deleteAll(db)
+                }
             }
         } catch {
             // A silently failed commit loses the message — never keep it quiet.
             print("meshage-store: commit failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Optimistic outgoing attachment row — visible the instant the user picks
+    /// media, before the blob upload finishes (M5 UX: "add" means it shows up).
+    func commitAttachmentPlaceholder(convID: String, message: Message) {
+        _ = try? database.dbWriter.write { db in
+            guard var conv = try Conversation.fetchOne(db, key: convID) else { return }
+            conv.lastMessageAt = message.ts / 1000
+            try conv.save(db)
+            var saved = message
+            try saved.save(db)
         }
     }
 
@@ -267,6 +289,18 @@ final class ChatStore: ObservableObject {
             guard var message = try Message.fetchOne(db, key: messageID) else { return }
             message.state = state.rawValue
             try message.save(db)
+        }
+    }
+
+    /// Append one ended-call row to the conversation timeline (M6). Call rows
+    /// are local-only — no outbox, no seq allocation, just the log + ordering.
+    func appendCallLog(convID: String, message: Message) {
+        _ = try? database.dbWriter.write { db in
+            guard var conv = try Conversation.fetchOne(db, key: convID) else { return }
+            conv.lastMessageAt = message.ts / 1000
+            try conv.save(db)
+            var saved = message
+            try saved.save(db)
         }
     }
 

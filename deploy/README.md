@@ -8,7 +8,7 @@ self-hosted instance (PLAN §7). Docs live in [docs/self-host-guide.md](../docs/
 
 | File | Purpose |
 |---|---|
-| `docker-compose.yml` | relay + push-gateway + Caddy, built from the repo root |
+| `docker-compose.yml` | relay + push-gateway + Caddy + coturn (STUN/TURN for calls, M6), built from the repo root |
 | `Caddyfile` | Let's Encrypt TLS for a domain, reverse-proxying the relay |
 | `funnel-setup.sh` | Tailscale Funnel path for home boxes without port forwarding |
 | `.env.example` | every environment variable, with defaults and comments |

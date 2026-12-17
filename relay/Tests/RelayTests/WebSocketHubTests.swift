@@ -99,7 +99,7 @@ import Testing
 
         let carolRoutingID = Fingerprint.routingID(for: carol.publicBundle)
         #expect(await services.inbox.count(routingID: carolRoutingID) == 1)
-        #expect(await recorder.recorded == [carolRoutingID])
+        #expect(await recorder.routingIDs == [carolRoutingID])
         #expect(await aliceSocket.frameCount == 1) // no error frames
     }
 

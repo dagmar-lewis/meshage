@@ -15,6 +15,15 @@ final class BlobService: ObservableObject {
     /// Blob IDs fetched and stored locally (drives bubble UI refresh).
     @Published private(set) var downloaded: Set<String> = []
     @Published private(set) var failures: Set<String> = []
+    /// Live upload progress keyed by placeholder message id (M6-UX): drives
+    /// the percent + speed counter on the outgoing attachment bubble.
+    @Published private(set) var uploadProgress: [String: UploadProgress] = [:]
+
+    struct UploadProgress: Equatable {
+        let sent: Int64
+        let total: Int64
+        let startedAt: Date
+    }
 
     init(store: ChatStore, identity: IdentityManager) {
         self.store = store
@@ -22,11 +31,24 @@ final class BlobService: ObservableObject {
     }
 
     /// Encrypt + upload to the relay blob store.
-    func upload(_ data: Data, blobID: String, peer: IdentityPublicBundle) async throws {
+    func upload(_ data: Data, blobID: String, peer: IdentityPublicBundle, progressKey: String? = nil) async throws {
         guard let relay else { throw MeshCoreError.transportClosed }
         let key = try identity.agreementSource.blobKey(with: peer, blobID: blobID)
         let ciphertext = try BlobCrypto.encrypt(data, key: key)
-        try await relay.putBlob(id: blobID, data: ciphertext)
+
+        let startedAt = Date()
+        if let progressKey {
+            uploadProgress[progressKey] = UploadProgress(sent: 0, total: Int64(ciphertext.count), startedAt: startedAt)
+        }
+        defer { if let progressKey { uploadProgress[progressKey] = nil } }
+
+        try await relay.putBlob(id: blobID, data: ciphertext) { sent, total in
+            Task { @MainActor in
+                // Keep the start time; send counters arrive on a session queue.
+                let started = self.uploadProgress[progressKey ?? ""]?.startedAt ?? startedAt
+                self.uploadProgress[progressKey ?? ""] = UploadProgress(sent: sent, total: total, startedAt: started)
+            }
+        }
     }
 
     /// Fetch, verify, decrypt, and cache an attachment. Returns the local file

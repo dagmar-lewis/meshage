@@ -48,7 +48,7 @@ final class IdentityManager: ObservableObject {
     /// (`setoken`), but those keys are non-exportable, which breaks the TLS
     /// identity path (no cert↔key identity can be built) — simulator runs use
     /// software keys so the listener gets a certificate.
-    private static var secureEnclaveSupported: Bool {
+    private nonisolated static var secureEnclaveSupported: Bool {
         #if targetEnvironment(simulator)
         return false
         #else
@@ -56,11 +56,19 @@ final class IdentityManager: ObservableObject {
         #endif
     }
 
-    /// Fresh identity at onboarding time.
-    func createIdentity(alias: String) throws {
-        let wantsSE = Self.secureEnclaveSupported
+    /// Key-generation material produced off the main actor (see createIdentity).
+    private struct GeneratedMaterial {
+        let signingKey: SecKey
+        let agreement: KeyMaterial.GeneratedAgreement
+        let usesSecureEnclave: Bool
+    }
+
+    /// Hardware-bound key generation (Secure Enclave on device) — runs on a
+    /// background task. Nonisolated by design: it touches no actor state.
+    private nonisolated static func generateKeyMaterial() throws -> GeneratedMaterial {
+        let wantsSE = secureEnclaveSupported
         var signingKey = try? KeyMaterial.generateSigningKey(secureEnclave: wantsSE)
-        var agreement: KeyMaterial.GeneratedAgreement? = try? KeyMaterial.generateAgreementKey(secureEnclave: wantsSE)
+        var agreement = try? KeyMaterial.generateAgreementKey(secureEnclave: wantsSE)
         var usesSE = wantsSE && signingKey != nil && agreement != nil
 
         if signingKey == nil || agreement == nil {
@@ -72,14 +80,33 @@ final class IdentityManager: ObservableObject {
         guard let sk = signingKey, let ag = agreement else {
             throw MeshCoreError.cryptoFailure("identity generation failed")
         }
+        return GeneratedMaterial(signingKey: sk, agreement: ag, usesSecureEnclave: usesSE)
+    }
 
-        keystore = SecKeyKeystore(signingKey: sk, publicBundle: try KeyMaterial.publicBundle(signingKey: sk, agreementKey: ag.publicKey))
-        agreementSource = ag.source
-        usesSecureEnclave = usesSE
+    /// Fresh identity at onboarding time. Key generation is hardware-bound
+    /// (Secure Enclave round-trips on device) and runs OFF the main actor —
+    /// synchronously blocking the UI here froze onboarding for seconds on
+    /// device (the "Create identity" spinner hung mid-animation).
+    func createIdentity(alias: String) async throws {
+        print("meshage-identity: creating identity")
+        let material = try await Task.detached(priority: .userInitiated) {
+            try Self.generateKeyMaterial()
+        }.value
+
+        keystore = SecKeyKeystore(
+            signingKey: material.signingKey,
+            publicBundle: try KeyMaterial.publicBundle(
+                signingKey: material.signingKey,
+                agreementKey: material.agreement.publicKey
+            )
+        )
+        agreementSource = material.agreement.source
+        usesSecureEnclave = material.usesSecureEnclave
         self.alias = alias
 
-        try? Keychain.save(account: "agreement.key", data: ag.persist)
-        UserDefaults.standard.set(usesSE, forKey: "identity.usesSE")
+        try? Keychain.save(account: "agreement.key", data: material.agreement.persist)
+        UserDefaults.standard.set(material.usesSecureEnclave, forKey: "identity.usesSE")
+        print("meshage-identity: identity created for \(alias)")
 
         Task { [weak self] in _ = await self?.ensureTLSIdentity() }
     }

@@ -184,6 +184,7 @@ Roles: per-user inbox (store-and-forward, pull-based), group fan-out, attachment
 | **M3 — Push (wk 5–6)** | Push gateway (Vapor, same VPS), APNs integration, background pull on push | Killed app → push → background fetch → message renders |
 | **M4 — Groups (wk 6–8)** | Sender-key distribution, group fan-out via relays, opportunistic direct links, group UI (cap ~20) | 5-person group, mixed online/offline members |
 | **M5 — Harden & ship** | Attachments (chunked, encrypted, LAN-fast direct transfer), abuse controls tuned, **network-compat checklist: real NetBird network + plain-WireGuard conf test between two devices**, App Store compliance pass (§14), self-host guide validated, TestFlight | Public TestFlight + non-author completes self-host setup; NetBird + plain-WG dialing confirmed |
+| **M6 — Calls (1:1 voice + video)** | `.call` signaling envelopes (HPKE "call" context, no ratchet interaction, protocol-spec §16); WebRTC media with identity-bound DTLS fingerprints; CallKit + PushKit VoIP wake-ups (content-free, §14); coturn STUN/TURN in the compose stack; call log in the timeline | Two-device matrix: LAN + Tailscale audio/video calls; killed-app incoming call rings via VoIP push and answers over CallKit; DTLS-fingerprint mismatch aborts; self-host guide covers coturn ports |
 
 Repo layout:
 
@@ -252,4 +253,4 @@ App Store. Requirements that DO apply, and how this plan meets them:
 | Export compliance | Declare encryption | Standard algorithms only (CryptoKit/SwiftCrypto: P-256, X25519, AES-GCM, SHA-2) → mass-market/exempt classification; `ITSAppUsesNonExemptEncryption` set accordingly; semiannual BIS self-classification report if Cat. 5 Part 2 mass market (routine — Signal/SimpleX do it) |
 | Local Network privacy (iOS 14+) | Purpose string for Bonjour/local network use | `NSLocalNetworkUsageDescription` scoped to "find nearby contacts for direct offline chat" (`lan` mode) |
 
-Also in our favor: no payments, no accounts (no 3.1/SSO issues), no VoIP calls in MVP (no CallKit/1.1.6 concerns), privacy nutrition label can honestly say "no data collected" — reviewed as plausible because relays see only ciphertext.
+Also in our favor: no payments, no accounts (no 3.1/SSO issues), privacy nutrition label can honestly say "no data collected" — reviewed as plausible because relays see only ciphertext. **Update (M6):** calls ship, so the "no VoIP" exemption is gone — 1.1.6/CallKit obligations are now handled explicitly: calls report to CallKit and wake via PushKit VoIP pushes (content-free), per protocol-spec §16.

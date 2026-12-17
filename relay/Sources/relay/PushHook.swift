@@ -3,26 +3,44 @@ import Foundation
 import Logging
 import NIOCore
 
+/// Which wake-up the gateway should send (M6): a new-message alert or a
+/// PushKit VoIP push for an incoming call. Wire strings match the gateway's
+/// `/push` body contract.
+enum PushNotifyKind: String, Sendable {
+    case alert
+    case voip
+}
+
 /// Notifies the push gateway (PLAN §8) that an offline identity has queued
-/// mail, so the gateway can wake the device with a content-free APNs ping.
+/// mail (or is being called, M6), so the gateway can wake the device with a
+/// content-free APNs push.
 protocol PushNotifying: Sendable {
     /// Fire-and-forget: implementations must never throw into the routing
     /// path and should return immediately (do the network work in a Task).
-    func notifyOffline(routingID: String) async
+    func notifyOffline(routingID: String, kind: PushNotifyKind) async
+}
+
+extension PushNotifying {
+    /// Queued user mail — the default hook (PLAN §8).
+    func notifyOffline(routingID: String) async {
+        await notifyOffline(routingID: routingID, kind: .alert)
+    }
 }
 
 /// No-op hook used when `RELAY_PUSH_GATEWAY_URL` is unset.
 struct NoopPushNotifier: PushNotifying {
-    func notifyOffline(routingID: String) async {}
+    func notifyOffline(routingID: String, kind: PushNotifyKind) async {}
 }
 
-/// POSTs `{"routingID": ..., "relayURL": ...}` to `<gateway>/push`, with an
-/// optional `X-Shared-Secret` header (PLAN §8). Failures are logged, never
-/// surfaced to the sender — the envelope is already queued and safe.
+/// POSTs `{"routingID": ..., "relayURL": ..., "kind": ...}` to
+/// `<gateway>/push`, with an optional `X-Shared-Secret` header (PLAN §8).
+/// Failures are logged, never surfaced to the sender — the envelope is
+/// already queued and safe.
 struct RelayPushHook: PushNotifying {
     struct PushBody: Codable, Sendable {
         let routingID: String
         let relayURL: String
+        let kind: String
     }
 
     let gatewayPushURL: String
@@ -46,14 +64,16 @@ struct RelayPushHook: PushNotifying {
         )
     }
 
-    func notifyOffline(routingID: String) async {
-        Task { await post(routingID: routingID) }
+    func notifyOffline(routingID: String, kind: PushNotifyKind) async {
+        Task { await post(routingID: routingID, kind: kind) }
     }
 
-    private func post(routingID: String) async {
+    private func post(routingID: String, kind: PushNotifyKind) async {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        guard let payload = try? encoder.encode(PushBody(routingID: routingID, relayURL: relayURL)) else {
+        guard let payload = try? encoder.encode(
+            PushBody(routingID: routingID, relayURL: relayURL, kind: kind.rawValue)
+        ) else {
             return
         }
         var request = HTTPClientRequest(url: gatewayPushURL)

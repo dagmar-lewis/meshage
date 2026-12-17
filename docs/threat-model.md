@@ -16,7 +16,8 @@ Protocol details: [protocol-spec.md](protocol-spec.md). Deployment modes:
 | **Mesh operator** (Tailscale/NetBird coordination, or whoever sees your tunnel) | your endpoints (IPs/100.x names), connection timing, the fact that peers contact each other | message plaintext; direct links carry pinned-TLS + E2E regardless of what the tunnel can observe |
 | **LAN attacker** (ARP spoofing, rogue AP, traffic sniffing) | connection metadata to peer IP:47474 | nothing readable — TLS fails closed because the presented SPKI must hash to the fingerprint pinned from the contact card |
 | **Push gateway operator** | recipient fingerprint + "which relay to poll", device token | any content, sender identity, or timing detail beyond the ping moment |
-| **Apple (APNs)** | device token, notification delivery metadata | the ping is content-free ("New message"), per PLAN §8 |
+| **Apple (APNs)** | device token, notification delivery metadata | the ping is content-free ("New message", and sound-only for VoIP call wake-ups), per PLAN §8 |
+| **TURN operator** (coturn in the compose stack) | that two fingerprints are exchanging SRTP media, packet sizes/timing, allocation credentials | media plaintext — TURN relays SRTP ciphertext only; DTLS keys are authenticated against the pinned identity through the signed signaling envelope ([protocol-spec §16](protocol-spec.md#16-call-signaling-m6)) |
 
 Note on "pairing": a relay necessarily learns which *fingerprint pairs*
 exchange envelopes — that is its routing function. It cannot map fingerprints
@@ -61,6 +62,7 @@ authenticated peer — [protocol-spec.md §7](protocol-spec.md).
 | **Relay quota abuse / spam registration** | disk/bandwidth exhaustion of a public relay | signed registration by identity key, per-identity daily message limit (`RELAY_DAILY_MESSAGE_LIMIT`), inbox caps (`RELAY_MAX_INBOX`), TTL cleanup (`RELAY_TTL_DAYS`), rate limits (PLAN §7, abuse controls from day one) |
 | **Endpoint spoofing** (attacker publishes fake reachability hints to divert future direct dials) | victim dials attacker instead of peer | `endpoints` envelopes are signed **and** sealed E2E (protocol-spec §11); receivers accept endpoint updates only from the verified contact identity |
 | **MITM on LAN / hostile Wi-Fi** | traffic interception or connection hijack | SPKI pinning from the contact card — handshake fails on any key mismatch, hostname-independent |
+| **Call signaling MITM / malicious relay injecting media path** | attacker substitutes DTLS fingerprints to wire themselves into a call's media | the `offer`/`answer` signal carries the sender's DTLS fingerprint inside the **signed** envelope; the receiver aborts unless every `a=fingerprint` in the received SDP matches that authenticated value (protocol-spec §16, M6 D3) — the media-path analogue of SPKI pinning |
 | **Compromised blob store** | attacker reads/stores attachments | blobs are client-encrypted; the receiver verifies the assembled ciphertext SHA-256 against `attachment-meta.sha256` before decrypting |
 | **Malicious mesh operator** | endpoint/timing visibility | tunnel is not the boundary: E2E + pinning hold on any layer ([network-modes.md](network-modes.md)) |
 | **Push gateway abuse** | spam pings to devices | shared secrets on both endpoints (`RELAY_PUSH_SHARED_SECRET`, `GATEWAY_SHARED_SECRET`); pings are content-free so a compromised gateway reveals nothing but "someone messaged someone" |

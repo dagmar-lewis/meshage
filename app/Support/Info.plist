@@ -31,13 +31,17 @@
 		<string>_chat._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>Scan a contact card QR code to add someone securely.</string>
+	<string>Scan a contact card QR code to add someone securely, and send video during calls.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Meshage finds nearby contacts on your Wi-Fi to deliver messages directly between devices, without any server.</string>
+	<string>Meshage finds nearby contacts on your Wi-Fi to deliver messages and place calls directly between devices, without any server.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Meshage calls are end-to-end encrypted; the microphone is used only for call audio.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>
 		<string>remote-notification</string>
+		<string>voip</string>
+		<string>audio</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
