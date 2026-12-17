@@ -32,6 +32,9 @@ services:
       # The relay reaches the push gateway over the compose network. This
       # intentionally overrides any RELAY_PUSH_GATEWAY_URL set in .env.
       RELAY_PUSH_GATEWAY_URL: http://push-gateway:8081
+      # Token registrations forwarded from the app must satisfy the gateway's
+      # shared secret — same value as the gateway's GATEWAY_SHARED_SECRET.
+      RELAY_PUSH_REGISTER_SECRET: ${GATEWAY_SHARED_SECRET:-}
     volumes:
       # Inboxes + attachment blob store (TTL-cleared by the relay).
       - relay-data:/data

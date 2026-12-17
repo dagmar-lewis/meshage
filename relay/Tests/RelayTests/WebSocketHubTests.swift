@@ -83,8 +83,40 @@ import Testing
         let frames = await bobSocket.frames
         let received = try Envelope.decode(frames[1])
         #expect(received == message)
-        // Live delivery does not fire the push hook (PLAN §8).
-        #expect(await services.inbox.count(routingID: Fingerprint.routingID(for: bob.publicBundle)) == 0)
+        // STORE FIRST (PLAN-v5 §4.2): even live delivery queues the envelope
+        // until the recipient acks it after persisting.
+        let bobRoutingID = Fingerprint.routingID(for: bob.publicBundle)
+        #expect(await services.inbox.count(routingID: bobRoutingID) == 1)
+        // Alice gets the durable confirmation — this is "sent", not the write.
+        #expect(await aliceSocket.waitForFrames(2))
+        guard case let .received(id) = try RelayFrame.decode(await aliceSocket.frames[1]) else {
+            Issue.record("expected relayReceived")
+            return
+        }
+        #expect(id == message.id)
+        // No push for live delivery (PLAN §8).
+        // Bob acks after persisting → the inbox row is deleted.
+        await services.hub.handleFrame(try RelayFrame.ack(ids: [message.id]).encoded(), from: bobSocket)
+        #expect(await services.inbox.count(routingID: bobRoutingID) == 0)
+    }
+
+    @Test func senderRetryIsIdempotentAndDoesNotDuplicate() async throws {
+        let services = makeServices()
+        let alice = SoftwareIdentityKeystore()
+        let bob = SoftwareIdentityKeystore()
+        let aliceSocket = try await auth(services.hub, alice)
+
+        let message = try TestSupport.signedEnvelope(from: alice, type: .msg, to: bob.publicBundle, body: Data("ct".utf8))
+        await services.hub.handleFrame(try message.encoded(), from: aliceSocket)
+        await services.hub.handleFrame(try message.encoded(), from: aliceSocket)
+
+        let bobRoutingID = Fingerprint.routingID(for: bob.publicBundle)
+        #expect(await services.inbox.count(routingID: bobRoutingID) == 1)
+        // Both attempts are confirmed (the retry re-confirms), no error frames.
+        let frames = await aliceSocket.frames
+        #expect(frames.count == 3) // challenge + 2 × relayReceived
+        let confirmations = try frames.dropFirst().map { try RelayFrame.decode($0) }
+        #expect(confirmations.allSatisfy { $0 == .received(id: message.id) })
     }
 
     @Test func queuesOfflineRecipientAndFiresPushHook() async throws {
@@ -100,10 +132,34 @@ import Testing
         let carolRoutingID = Fingerprint.routingID(for: carol.publicBundle)
         #expect(await services.inbox.count(routingID: carolRoutingID) == 1)
         #expect(await recorder.routingIDs == [carolRoutingID])
-        #expect(await aliceSocket.frameCount == 1) // no error frames
+        // Alice's frames: challenge + relayReceived — no error frames.
+        #expect(await aliceSocket.waitForFrames(2))
+        #expect(await aliceSocket.frameCount == 2)
+        let confirmation = try RelayFrame.decode(await aliceSocket.frames[1])
+        #expect(confirmation == .received(id: message.id))
     }
 
-    @Test func quotaErrorWhenInboxFull() async throws {
+    @Test func pushIsCoalescedForBursts() async throws {
+        let recorder = RecordingPushNotifier()
+        let services = makeServices(push: recorder) { config in
+            config.pushCoalesceSeconds = 60
+        }
+        let alice = SoftwareIdentityKeystore()
+        let carol = SoftwareIdentityKeystore()
+        let aliceSocket = try await auth(services.hub, alice)
+
+        for n in 1...3 {
+            let message = try TestSupport.signedEnvelope(from: alice, type: .msg, to: carol.publicBundle, body: Data("\(n)".utf8))
+            await services.hub.handleFrame(try message.encoded(), from: aliceSocket)
+        }
+
+        // Three queued, ONE push (first-since-drain), then the window suppresses.
+        let carolRoutingID = Fingerprint.routingID(for: carol.publicBundle)
+        #expect(await services.inbox.count(routingID: carolRoutingID) == 3)
+        #expect(await recorder.routingIDs.count == 1)
+    }
+
+    @Test func quotaErrorCarriesRefAndRetryAfter() async throws {
         let services = makeServices { config in
             config.maxInbox = 1
         }
@@ -116,9 +172,14 @@ import Testing
         await services.hub.handleFrame(try first.encoded(), from: aliceSocket)
         await services.hub.handleFrame(try second.encoded(), from: aliceSocket)
 
-        #expect(await aliceSocket.frameCount == 2)
-        let err = try TestSupport.relayError(from: await aliceSocket.frames[1])
+        #expect(await aliceSocket.waitForFrames(3))
+        let frames = await aliceSocket.frames
+        let firstConfirmation = try RelayFrame.decode(frames[1])
+        #expect(firstConfirmation == .received(id: first.id))
+        let err = try TestSupport.relayError(from: frames[2])
         #expect(err.code == "quota")
+        #expect(err.ref == second.id)
+        #expect(err.retryAfterMs != nil)
         #expect(await services.inbox.count(routingID: Fingerprint.routingID(for: carol.publicBundle)) == 1)
     }
 
@@ -242,9 +303,14 @@ import Testing
         await services.hub.handleFrame(try first.encoded(), from: socket)
         await services.hub.handleFrame(try second.encoded(), from: socket)
 
-        #expect(await socket.frameCount == 2)
-        let err = try TestSupport.relayError(from: await socket.frames[1])
+        #expect(await socket.waitForFrames(3))
+        let frames = await socket.frames
+        // First message was stored + confirmed; second hit the per-IP backstop.
+        let confirmation = try RelayFrame.decode(frames[1])
+        #expect(confirmation == .received(id: first.id))
+        let err = try TestSupport.relayError(from: frames[2])
         #expect(err.code == "rate")
+        #expect(err.ref == second.id)
         // First message was routed; second was dropped.
         #expect(await services.inbox.count(routingID: Fingerprint.routingID(for: bob.publicBundle)) == 1)
     }
@@ -262,8 +328,12 @@ import Testing
         await services.hub.handleFrame(try first.encoded(), from: socket)
         await services.hub.handleFrame(try second.encoded(), from: socket)
 
-        let err = try TestSupport.relayError(from: await socket.frames[1])
+        #expect(await socket.waitForFrames(3))
+        let frames = await socket.frames
+        #expect(try RelayFrame.decode(frames[1]) == .received(id: first.id))
+        let err = try TestSupport.relayError(from: frames[2])
         #expect(err.code == "rate")
+        #expect(err.ref == second.id)
         #expect(await services.inbox.count(routingID: Fingerprint.routingID(for: bob.publicBundle)) == 1)
     }
 
@@ -327,6 +397,121 @@ import Testing
         try? await Task.sleep(for: .seconds(1.5))
         #expect(!(await socket.isClosed), "an authenticated socket must not be evicted by the auth deadline")
         #expect(await services.hub.sessionCount() == 1)
+    }
+
+    // MARK: Relay control frames (PLAN-v5 §4.3)
+
+    @Test func relayFrameBeforeAuthIsRejected() async throws {
+        let services = makeServices()
+        let socket = MockClientSocket()
+        await services.hub.accept(socket: socket)
+        _ = await socket.waitForFrames(1)
+
+        await services.hub.handleFrame(try RelayFrame.ack(ids: ["x"]).encoded(), from: socket)
+        let err = try TestSupport.relayError(from: await socket.frames[1])
+        #expect(err.code == "auth")
+    }
+
+    @Test func relayPingIsAnsweredWithPong() async throws {
+        let services = makeServices()
+        let alice = SoftwareIdentityKeystore()
+        let socket = try await auth(services.hub, alice)
+
+        await services.hub.handleFrame(try RelayFrame.ping.encoded(), from: socket)
+        #expect(await socket.waitForFrames(2))
+        #expect(try RelayFrame.decode(await socket.frames[1]) == .pong)
+    }
+
+    @Test func relayFetchPagesAndReportsRemaining() async throws {
+        let services = makeServices()
+        let alice = SoftwareIdentityKeystore()
+        let bob = SoftwareIdentityKeystore()
+        let bobRoutingID = Fingerprint.routingID(for: bob.publicBundle)
+        let inbox = services.inbox
+        for n in 1...3 {
+            try await inbox.enqueue(
+                routingID: bobRoutingID,
+                envelope: TestSupport.signedEnvelope(from: alice, type: .msg, to: bob.publicBundle, body: Data("\(n)".utf8)),
+                maxInbox: 10
+            )
+        }
+
+        let bobSocket = try await auth(services.hub, bob)
+        await services.hub.handleFrame(try RelayFrame.fetch(RelayFetchRequest(limit: 2)).encoded(), from: bobSocket)
+
+        // 2 envelopes + fetched(remaining: 1); everything stays queued.
+        #expect(await bobSocket.waitForFrames(4))
+        let frames = await bobSocket.frames
+        let first = try Envelope.decode(frames[1])
+        let second = try Envelope.decode(frames[2])
+        #expect([first, second].map(\.body).allSatisfy { $0 != nil })
+        #expect(try RelayFrame.decode(frames[3]) == .fetched(remaining: 1))
+        #expect(await services.inbox.count(routingID: bobRoutingID) == 3)
+    }
+
+    @Test func relayAckDeletesBatch() async throws {
+        let services = makeServices()
+        let alice = SoftwareIdentityKeystore()
+        let bob = SoftwareIdentityKeystore()
+        let bobRoutingID = Fingerprint.routingID(for: bob.publicBundle)
+        let inbox = services.inbox
+        var ids: [String] = []
+        for n in 1...3 {
+            let envelope = try TestSupport.signedEnvelope(from: alice, type: .msg, to: bob.publicBundle, body: Data("\(n)".utf8))
+            try await inbox.enqueue(routingID: bobRoutingID, envelope: envelope, maxInbox: 10)
+            ids.append(envelope.id)
+        }
+
+        let bobSocket = try await auth(services.hub, bob)
+        await services.hub.handleFrame(try RelayFrame.ack(ids: ids).encoded(), from: bobSocket)
+        #expect(await services.inbox.count(routingID: bobRoutingID) == 0)
+    }
+
+    @Test func pushTokenRegistrationIsForwarded() async throws {
+        let recorder = RecordingPushNotifier()
+        let services = makeServices(push: recorder)
+        let alice = SoftwareIdentityKeystore()
+        let socket = try await auth(services.hub, alice)
+
+        let token = RelayPushToken(kind: "voip", token: "feedface0011")
+        await services.hub.handleFrame(try RelayFrame.pushToken(token).encoded(), from: socket)
+
+        let routingID = Fingerprint.routingID(for: alice.publicBundle)
+        let registered = await recorder.registeredTokens
+        #expect(registered.count == 1)
+        #expect(registered[0].0 == routingID)
+        #expect(registered[0].1 == token)
+    }
+
+    @Test func serverToClientFramesFromClientAreRejected() async throws {
+        let services = makeServices()
+        let alice = SoftwareIdentityKeystore()
+        let socket = try await auth(services.hub, alice)
+
+        await services.hub.handleFrame(try RelayFrame.received(id: "x").encoded(), from: socket)
+        let err = try TestSupport.relayError(from: await socket.frames[1])
+        #expect(err.code == "unsupported-type")
+    }
+}
+
+/// XFF trust rules for client-IP resolution (PLAN-v5 §5.3).
+@Suite struct TrustedProxyTests {
+    @Test func loopbackAndPrivateRangesAreTrusted() {
+        var config = RelayConfig()
+        #expect(isTrustedProxy("127.0.0.1", config))
+        #expect(isTrustedProxy("::1", config))
+        #expect(isTrustedProxy("10.0.0.5", config))
+        #expect(isTrustedProxy("192.168.1.24", config))
+        #expect(isTrustedProxy("172.20.0.3", config))
+        #expect(isTrustedProxy("172.32.0.3", config) == false)
+        #expect(isTrustedProxy("fd7a:115c:a1e0::1", config))
+        #expect(isTrustedProxy("fe80::1", config))
+        // Public peers are never trusted.
+        #expect(!isTrustedProxy("203.0.113.7", config))
+        #expect(!isTrustedProxy("unknown", config))
+        // Configured prefixes extend trust (e.g. CGNAT range).
+        config.trustedProxyPrefixes = ["100.64."]
+        #expect(isTrustedProxy("100.64.0.12", config))
     }
 }
 

@@ -70,7 +70,7 @@ func routes(_ app: Application, services: RelayServices) throws {
     // MARK: Registration (PLAN §7: signed registration by identity key)
 
     app.post("register") { req async throws -> RegisterResponse in
-        guard await services.registerLimiter.allow(req.remoteAddress?.ipAddress ?? "unknown") else {
+        guard await services.registerLimiter.allow(clientIP(req, config: services.config)) else {
             throw Abort(.tooManyRequests, reason: "registration rate limited")
         }
         let body: RegisterRequestBody
@@ -100,7 +100,7 @@ func routes(_ app: Application, services: RelayServices) throws {
 
     app.get("blob", ":id") { req async throws -> Response in
         let id = req.parameters.get("id") ?? ""
-        guard await services.blobLimiter.allow(req.remoteAddress?.ipAddress ?? "unknown") else {
+        guard await services.blobLimiter.allow(clientIP(req, config: services.config)) else {
             throw Abort(.tooManyRequests, reason: "blob rate limited")
         }
         do {
@@ -117,7 +117,7 @@ func routes(_ app: Application, services: RelayServices) throws {
 
     app.put("blob", ":id") { req async throws -> Response in
         let id = req.parameters.get("id") ?? ""
-        guard await services.blobLimiter.allow(req.remoteAddress?.ipAddress ?? "unknown") else {
+        guard await services.blobLimiter.allow(clientIP(req, config: services.config)) else {
             throw Abort(.tooManyRequests, reason: "blob rate limited")
         }
         // Signed-identity auth (PLAN §7 abuse controls): X-Chat-Sender carries
@@ -160,7 +160,7 @@ func routes(_ app: Application, services: RelayServices) throws {
             ws.pingInterval = .seconds(Int64(services.config.heartbeatIntervalSeconds))
         }
         let hub = services.hub
-        let socket = VaporClientSocket(ws: ws, peer: req.remoteAddress?.ipAddress ?? "unknown")
+        let socket = VaporClientSocket(ws: ws, peer: clientIP(req, config: services.config))
         socket.startConsumer(hub: hub)
         Task { await hub.accept(socket: socket) }
         // Clients send one UTF-8 JSON envelope per TEXT frame; binary frames are
@@ -255,7 +255,7 @@ final class VaporClientSocket: ClientSocket, @unchecked Sendable {
                 pump.processed()
             }
             if pump.isOverflowed {
-                try? await socket.send(RelayErrorFrame.rate.data(detail: "inbound buffer exceeded"))
+                try? await socket.send(RelayErrorFrame.rate.frame(detail: "inbound buffer exceeded").encoded())
                 await socket.close()
                 await hub.disconnect(socket: socket)
             }
@@ -296,4 +296,40 @@ struct RegisterRequestBody: Codable {
 struct RegisterResponse: Content {
     let ok: Bool
     let routingID: String
+}
+
+// MARK: Client IP resolution (PLAN-v5 §5.3)
+
+/// Resolve the real client IP. When the TCP peer is a trusted proxy (loopback
+/// and private ranges by default, plus `RELAY_TRUSTED_PROXIES` prefixes), the
+/// `X-Forwarded-For` first hop is honored — without this, every client behind
+/// Caddy or Funnel shares one rate-limit identity.
+func clientIP(_ req: Request, config: RelayConfig) -> String {
+    let remote = req.remoteAddress?.ipAddress ?? "unknown"
+    guard isTrustedProxy(remote, config) else { return remote }
+    if let forwarded = req.headers.first(name: "X-Forwarded-For") {
+        let first = forwarded.split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        if !first.isEmpty { return first }
+    }
+    return remote
+}
+
+/// True when `ip` is an address whose XFF header may be trusted: loopback,
+/// RFC1918/private ranges, IPv6 ULA/link-local, or a configured prefix.
+func isTrustedProxy(_ ip: String, _ config: RelayConfig) -> Bool {
+    guard ip != "unknown" else { return false }
+    if ip == "::1" || ip.hasPrefix("127.") || ip == "fe80::1" || ip.hasPrefix("fe80:") { return true }
+    if ip.hasPrefix("10.") || ip.hasPrefix("192.168.") || ip.hasPrefix("169.254.") { return true }
+    // IPv6 unique-local fc00::/7.
+    if ip.hasPrefix("fc") || ip.hasPrefix("fd") { return true }
+    // 172.16.0.0/12 (172.16–172.31).
+    let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
+    if parts.count == 4, parts[0] == "172",
+       let second = Int(parts[1]), (16...31).contains(second) {
+        return true
+    }
+    for prefix in config.trustedProxyPrefixes where !prefix.isEmpty && ip.hasPrefix(prefix) {
+        return true
+    }
+    return false
 }

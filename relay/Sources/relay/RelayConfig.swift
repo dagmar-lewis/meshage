@@ -25,6 +25,10 @@ struct RelayConfig: Sendable {
     var pushGatewayURL: String?
     /// `RELAY_PUSH_SHARED_SECRET` — sent as `X-Shared-Secret` to the gateway when set.
     var pushSharedSecret: String?
+    /// `RELAY_PUSH_REGISTER_SECRET` — forwarded to the gateway's `/register`
+    /// when the app binds a push token over the relay socket. Same value as
+    /// the gateway's `GATEWAY_SHARED_SECRET` (compose passes it through).
+    var pushRegisterSecret: String?
     /// `RELAY_PUBLIC_URL` — public https URL of this relay, advertised in push payloads.
     var publicURL: String?
     /// `RELAY_DAILY_MESSAGE_LIMIT` — per-identity routed-message cap per UTC day (PLAN §12).
@@ -36,6 +40,23 @@ struct RelayConfig: Sendable {
     /// `RELAY_AUTH_TIMEOUT_SECONDS` — close sockets that never complete the signed-hello
     /// handshake (they previously sat in the session table forever). 0 disables.
     var authTimeoutSeconds: Int = 10
+    /// Per-identity message burst (token bucket capacity) for authenticated
+    /// traffic. Clients behind one proxy share an IP, so post-auth limits key
+    /// on the routing ID; the per-IP bucket remains only as a coarse backstop.
+    var identityMessageBurst: Int = 60
+    /// Per-identity message refill (tokens per second).
+    var identityMessageRefillPerSecond: Double = 20
+    /// Per-identity fetch/ack bucket (tokens per minute) — catch-up drains must
+    /// not be starved by the message bucket.
+    var identityFetchPerMinute: Int = 600
+    /// Minimum seconds between push-gateway wake-ups for one recipient —
+    /// a burst of queued mail produces one push, not one per envelope.
+    var pushCoalesceSeconds: Int = 5
+    /// `RELAY_TRUSTED_PROXIES` — IP prefixes (comma-separated) whose
+    /// X-Forwarded-For header is trusted. Loopback and RFC1918/private ranges
+    /// are always trusted (compose network, Funnel's local proxy); add e.g.
+    /// `100.64.` for carrier-grade NAT deployments.
+    var trustedProxyPrefixes: [String] = []
 
     // MARK: Derived abuse-control knobs (code defaults, not env-tunable in v1)
 
@@ -66,10 +87,19 @@ struct RelayConfig: Sendable {
         c.maxBlobBytes = env.int("RELAY_MAX_BLOB_BYTES") ?? c.maxBlobBytes
         c.pushGatewayURL = env["RELAY_PUSH_GATEWAY_URL"].nonEmpty
         c.pushSharedSecret = env["RELAY_PUSH_SHARED_SECRET"].nonEmpty
+        c.pushRegisterSecret = env["RELAY_PUSH_REGISTER_SECRET"].nonEmpty
         c.publicURL = env["RELAY_PUBLIC_URL"].nonEmpty
         c.dailyMessageLimit = env.int("RELAY_DAILY_MESSAGE_LIMIT") ?? c.dailyMessageLimit
         c.heartbeatIntervalSeconds = env.int("RELAY_HEARTBEAT_INTERVAL_SECONDS") ?? c.heartbeatIntervalSeconds
         c.authTimeoutSeconds = env.int("RELAY_AUTH_TIMEOUT_SECONDS") ?? c.authTimeoutSeconds
+        c.identityMessageBurst = env.int("RELAY_IDENTITY_MESSAGE_BURST") ?? c.identityMessageBurst
+        c.identityMessageRefillPerSecond = env["RELAY_IDENTITY_MESSAGE_REFILL_PER_SEC"].flatMap { Double($0) }
+            ?? c.identityMessageRefillPerSecond
+        c.identityFetchPerMinute = env.int("RELAY_IDENTITY_FETCH_PER_MINUTE") ?? c.identityFetchPerMinute
+        c.pushCoalesceSeconds = env.int("RELAY_PUSH_COALESCE_SECONDS") ?? c.pushCoalesceSeconds
+        if let raw = env["RELAY_TRUSTED_PROXIES"].nonEmpty {
+            c.trustedProxyPrefixes = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        }
         return c
     }
 }

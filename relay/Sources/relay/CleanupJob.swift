@@ -34,6 +34,7 @@ enum CleanupJob {
         let cutoff = now.addingTimeInterval(-Double(services.config.ttlDays) * 86_400)
         let inboxRemoved = await services.inbox.purge(before: cutoff)
         let blobsRemoved = await services.blobs.purge(before: cutoff)
+        await services.registrations.flushCounters()
         let idle = services.config.cleanupInterval
         let registerPruned = await services.registerLimiter.prune(idleLongerThan: idle)
         let blobPruned = await services.blobLimiter.prune(idleLongerThan: idle)

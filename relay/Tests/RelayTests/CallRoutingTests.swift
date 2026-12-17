@@ -34,8 +34,13 @@ import Testing
         #expect(await bobSocket.waitForFrames(2))
         let delivered = try Envelope.decode(await bobSocket.frames[1])
         #expect(delivered == call)
-        // Live delivery → no inbox queue, no push.
-        #expect(await services.inbox.fetchAll(routingID: Fingerprint.routingID(for: bob.publicBundle)).isEmpty)
+        // STORE FIRST (PLAN-v5 §4.2): the call is queued even though Bob is
+        // live, so a dead socket can never swallow an offer; Alice's call
+        // signals are still confirmed to her socket.
+        let bobRoutingID = Fingerprint.routingID(for: bob.publicBundle)
+        #expect(await services.inbox.count(routingID: bobRoutingID) == 1)
+        #expect(await aliceSocket.waitForFrames(2))
+        #expect(try RelayFrame.decode(await aliceSocket.frames[1]) == .received(id: call.id))
     }
 
     @Test func queuesCallEnvelopeOfflineAndFiresVoIPPush() async throws {

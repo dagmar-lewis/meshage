@@ -44,10 +44,18 @@ actor InboxStore {
     /// Queue an envelope for `routingID`. Throws `.quotaExceeded` when the
     /// inbox already holds `maxInbox` envelopes — the relay answers the
     /// sender with a "quota" relay error and drops (PLAN §7).
-    func enqueue(routingID: String, envelope: Envelope, maxInbox: Int, at now: Date = Date()) throws {
+    ///
+    /// Idempotent per (routingID, envelope id): a retry that races the first
+    /// delivery queues nothing new and returns `false`, so at-least-once
+    /// sender retries can never duplicate a stored envelope (PLAN-v5 §4.2).
+    @discardableResult
+    func enqueue(routingID: String, envelope: Envelope, maxInbox: Int, at now: Date = Date()) throws -> Bool {
         var state = try state(for: routingID, now: now)
         guard state.queue.count < maxInbox else {
             throw InboxError.quotaExceeded(limit: maxInbox)
+        }
+        if state.queue.contains(where: { $0.envelope.id == envelope.id }) {
+            return false
         }
         let filename = "\(Self.filenameFormatter.string(from: now))-\(UUID().uuidString).envelope"
         let data = try envelope.encoded()
@@ -56,6 +64,7 @@ actor InboxStore {
         state.queue.append(QueuedEnvelope(filename: filename, envelope: envelope))
         state.lastTouch = now
         states[routingID] = state
+        return true
     }
 
     /// All queued envelopes for this identity, oldest first. They REMAIN
@@ -69,14 +78,27 @@ actor InboxStore {
 
     /// Delete one queued envelope by envelope id. Returns whether it existed.
     func ack(routingID: String, envelopeID: String) -> Bool {
-        guard var state = try? state(for: routingID) else { return false }
-        guard let index = state.queue.firstIndex(where: { $0.envelope.id == envelopeID }) else {
+        ack(routingID: routingID, envelopeIDs: [envelopeID]) > 0
+    }
+
+    /// Delete queued envelopes by id (batched ack). Returns how many existed.
+    func ack(routingID: String, envelopeIDs: [String]) -> Int {
+        guard var state = try? state(for: routingID), !envelopeIDs.isEmpty else { return 0 }
+        let ids = Set(envelopeIDs)
+        var removedNames: [String] = []
+        state.queue.removeAll { entry in
+            if ids.contains(entry.envelope.id) {
+                removedNames.append(entry.filename)
+                return true
+            }
             return false
         }
-        let removed = state.queue.remove(at: index)
-        try? FileManager.default.removeItem(at: inboxDir(routingID).appendingPathComponent(removed.filename))
+        guard !removedNames.isEmpty else { return 0 }
+        for name in removedNames {
+            try? FileManager.default.removeItem(at: inboxDir(routingID).appendingPathComponent(name))
+        }
         states[routingID] = state
-        return true
+        return removedNames.count
     }
 
     func count(routingID: String) -> Int {

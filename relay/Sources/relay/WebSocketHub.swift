@@ -32,14 +32,16 @@ enum RelayErrorFrame: String, Sendable {
     case tooLarge = "too-large"
     case alreadyAuthed = "already-authed"
 
-    func data(detail: String = "") -> Data {
-        struct Frame: Codable {
-            let relayError: String
-            let detail: String
-        }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        return (try? encoder.encode(Frame(relayError: rawValue, detail: detail))) ?? Data()
+    /// Wire frame (flat, backwards compatible — see `RelayErrorNotice`): old
+    /// clients parse `relayError` + `detail`; new clients also get `ref` and
+    /// `retryAfterMs` so errors map back to a message and a retry delay.
+    func frame(ref: String? = nil, retryAfterMs: Int? = nil, detail: String = "") -> RelayFrame {
+        .error(RelayErrorNotice(
+            code: rawValue,
+            ref: ref,
+            detail: detail.isEmpty ? nil : detail,
+            retryAfterMs: retryAfterMs
+        ))
     }
 }
 
@@ -66,13 +68,22 @@ struct WSSession: Sendable {
 actor WebSocketHub {
     private let inbox: InboxStore
     private let registrations: RegistrationStore
+    /// Coarse per-IP backstop (all clients behind one proxy share it).
     private let limiter: RateLimiter
+    /// Per-identity message bucket — the real post-auth limit, because many
+    /// people can share one proxy IP (carrier NAT, Caddy, Funnel).
+    private let identityLimiter: RateLimiter
+    /// Per-identity fetch/ack bucket — catch-up drains must not starve behind
+    /// the message bucket.
+    private let fetchLimiter: RateLimiter
     private let push: PushNotifying
     private let config: RelayConfig
     private let logger: Logger
 
     private var sessions: [String: WSSession] = [:]
     private var byRoutingID: [String: String] = [:]
+    /// Last push-gateway wake per recipient (push coalescing).
+    private var lastPushAt: [String: Date] = [:]
 
     init(
         inbox: InboxStore,
@@ -85,6 +96,11 @@ actor WebSocketHub {
         self.inbox = inbox
         self.registrations = registrations
         self.limiter = limiter
+        self.identityLimiter = RateLimiter(
+            capacity: config.identityMessageBurst,
+            refillPerSecond: config.identityMessageRefillPerSecond
+        )
+        self.fetchLimiter = RateLimiter(perMinute: config.identityFetchPerMinute)
         self.push = push
         self.config = config
         self.logger = logger
@@ -128,7 +144,7 @@ actor WebSocketHub {
             byRoutingID.removeValue(forKey: routingID)
         }
         logger.debug("closing socket past auth deadline", metadata: ["connectionID": .string(connectionID)])
-        try? await session.socket.send(RelayErrorFrame.auth.data(detail: "authentication deadline exceeded"))
+        try? await session.socket.send(RelayErrorFrame.auth.frame(detail: "authentication deadline exceeded").encoded())
         await session.socket.close()
     }
 
@@ -141,25 +157,41 @@ actor WebSocketHub {
         }
     }
 
-    /// Handle one raw client frame (one JSON envelope per WebSocket message).
+    /// Handle one raw client frame (one JSON message per WebSocket frame).
+    /// Application envelopes are tried first; MeshCore relay control frames
+    /// (`relayAck`, `relayFetch`, `relayPing`, …) are second; anything else is
+    /// a malformed frame.
     func handleFrame(_ frame: Data, from socket: any ClientSocket) async {
         guard let session = sessions[socket.connectionID] else { return } // unknown/closed socket
         guard frame.count <= config.maxMessageBytes else {
             await sendError(socket, .tooLarge, detail: "frame exceeds RELAY_MAX_MESSAGE_BYTES")
             return
         }
-        let envelope: Envelope
+        let envelope: Envelope?
         do {
             envelope = try Envelope.decode(frame)
         } catch {
-            await sendError(socket, .badEnvelope, detail: "\(error.localizedDescription)")
+            envelope = nil
+        }
+        if let envelope {
+            if session.routingID == nil {
+                await authenticate(envelope, session: session)
+            } else {
+                await handleAuthenticated(envelope, raw: frame, session: session)
+            }
             return
         }
-        if session.routingID == nil {
-            await authenticate(envelope, session: session)
-        } else {
-            await handleAuthenticated(envelope, raw: frame, session: session)
+        let relayFrame: RelayFrame?
+        do {
+            relayFrame = try RelayFrame.decode(frame)
+        } catch {
+            relayFrame = nil
         }
+        if let relayFrame {
+            await handleRelayFrame(relayFrame, session: session)
+            return
+        }
+        await sendError(socket, .badEnvelope, detail: "frame is neither an envelope nor a relay control frame")
     }
 
     // MARK: Inspection (observability + tests)
@@ -174,6 +206,62 @@ actor WebSocketHub {
 
     func sessionCount() -> Int {
         sessions.count
+    }
+
+    // MARK: Relay control frames (PLAN-v5 §4.3)
+
+    private func handleRelayFrame(_ frame: RelayFrame, session: WSSession) async {
+        let socket = session.socket
+        guard let senderRoutingID = session.routingID else {
+            // Control frames require an authenticated connection, like envelopes.
+            await sendError(socket, .auth)
+            return
+        }
+        switch frame {
+        case .welcome, .received, .error, .notify, .fetched:
+            // Server → client only; a client sending these is misbehaving.
+            await sendError(socket, .unsupportedType, detail: "relay frame is server-to-client only")
+
+        case .ack(let ids):
+            _ = await inbox.ack(routingID: senderRoutingID, envelopeIDs: ids)
+
+        case .fetch(let request):
+            guard await fetchLimiter.allow(senderRoutingID) else {
+                await sendError(socket, .rate, ref: nil, retryAfterMs: 5_000)
+                return
+            }
+            let queued = await inbox.fetchAll(routingID: senderRoutingID)
+            let page = request.limit > 0 ? Array(queued.prefix(request.limit)) : queued
+            for queuedEnvelope in page {
+                guard let data = try? queuedEnvelope.encoded() else { continue }
+                do {
+                    try await socket.send(data)
+                } catch {
+                    logger.debug("fetch interrupted by failed write", metadata: ["error": "\(error)"])
+                    return
+                }
+            }
+            // Cursor-based resumption is P3; P1 pages once with prefix() and
+            // reports everything left as remaining.
+            let remaining = max(0, queued.count - page.count)
+            if let data = try? RelayFrame.fetched(remaining: remaining).encoded() {
+                try? await socket.send(data)
+            }
+
+        case .pushToken(let token):
+            // Binding is authenticated: a connection may only register tokens
+            // for its own identity (previously anyone could register for any
+            // routing ID at the gateway).
+            await push.registerToken(routingID: senderRoutingID, token: token)
+
+        case .ping:
+            if let data = try? RelayFrame.pong.encoded() {
+                try? await socket.send(data)
+            }
+
+        case .pong:
+            break // liveness is enforced by the WebSocket-layer heartbeat
+        }
     }
 
     // MARK: Handshake
@@ -237,10 +325,11 @@ actor WebSocketHub {
             }
 
         case .fetch:
-            // Stream ALL queued envelopes verbatim, then the "done" sentinel.
+            // Stream ALL queued envelopes verbatim, then the "done" sentinel
+            // (legacy fetch — new clients use relayFetch with a page limit).
             // Envelopes remain queued until acked (PLAN §7).
-            guard await limiter.allow(session.ip) else {
-                await sendError(socket, .rate)
+            guard await fetchLimiter.allow(senderRoutingID) else {
+                await sendError(socket, .rate, retryAfterMs: 5_000)
                 return
             }
             let queued = await inbox.fetchAll(routingID: senderRoutingID)
@@ -264,8 +353,9 @@ actor WebSocketHub {
     }
 
     /// Route one msg/chunk/endpoints/call envelope: verify signature, enforce
-    /// limits, deliver live to a connected recipient or enqueue + fire the
-    /// push hook (PLAN §7/§8). Call signaling (M6) rides the same opaque-
+    /// limits, STORE FIRST, confirm durability to the sender, deliver live to
+    /// a connected recipient, and coalesce a push when nothing was delivered
+    /// live (PLAN-v5 §4.2). Call signaling (M6) rides the same opaque-
     /// ciphertext path — relays never learn it is a call, only its size.
     private func route(
         _ envelope: Envelope,
@@ -273,65 +363,102 @@ actor WebSocketHub {
         senderRoutingID: String,
         socket: any ClientSocket
     ) async {
-        // Abuse controls first (PLAN §12): per-IP token bucket, then signature
-        // (every envelope is verified before routing), then the per-identity
-        // daily message cap from the registration record.
+        let envelopeID = envelope.id
+        // Abuse controls (PLAN §12): per-identity bucket first (clients behind
+        // one proxy share an IP, so IP buckets only backstop), coarse per-IP
+        // limiter, then signature, then the per-identity daily cap.
+        guard await identityLimiter.allow(senderRoutingID) else {
+            await sendError(socket, .rate, ref: envelopeID, retryAfterMs: 2_000, detail: "identity message bucket empty")
+            return
+        }
         guard await limiter.allow(socket.peer) else {
-            await sendError(socket, .rate)
+            await sendError(socket, .rate, ref: envelopeID, retryAfterMs: 5_000, detail: "per-IP backstop")
             return
         }
         guard envelope.verifySignature() else {
-            await sendError(socket, .badSignature, detail: "unsigned or invalid envelope dropped")
+            await sendError(socket, .badSignature, ref: envelopeID, detail: "unsigned or invalid envelope dropped")
             return
         }
         guard await registrations.recordMessage(senderRoutingID, dailyLimit: config.dailyMessageLimit) else {
-            await sendError(socket, .rate, detail: "daily message limit reached")
+            await sendError(socket, .rate, ref: envelopeID, detail: "daily message limit reached")
             return
         }
         guard let recipientBundle = envelope.to.flatMap(IdentityPublicBundle.init(base64:)),
               !Fingerprint.routingID(for: recipientBundle).isEmpty else {
-            await sendError(socket, .badRecipient, detail: "recipient bundle malformed")
+            await sendError(socket, .badRecipient, ref: envelopeID, detail: "recipient bundle malformed")
             return
         }
         let recipient = Fingerprint.routingID(for: recipientBundle)
 
-        // Live delivery: send the frame verbatim to the recipient's socket.
+        // 1. STORE FIRST. A dead recipient socket can no longer lose the
+        //    envelope — it stays queued until the recipient acks it after
+        //    persisting (envelope-id idempotent, so sender retries are safe).
+        let inserted: Bool
+        do {
+            inserted = try await inbox.enqueue(
+                routingID: recipient,
+                envelope: envelope,
+                maxInbox: config.maxInbox
+            )
+        } catch InboxError.quotaExceeded {
+            await sendError(socket, .quota, ref: envelopeID, retryAfterMs: 60_000, detail: "recipient inbox full")
+            return
+        } catch {
+            logger.error("inbox enqueue failed", metadata: ["error": "\(error)"])
+            await sendError(socket, .badEnvelope, ref: envelopeID, detail: "could not queue envelope")
+            return
+        }
+
+        // 2. Confirm durability to the sender — this, not the socket write,
+        //    is what flips the client's bubble to "sent" (PLAN-v5 §4.1).
+        if let frame = try? RelayFrame.received(id: envelopeID).encoded() {
+            try? await socket.send(frame)
+        }
+
+        // 3. Live push. On a failed write the envelope is already stored;
+        //    the recipient drains it on reconnect, and the push hook fires.
+        var deliveredLive = false
         if let targetSessionID = byRoutingID[recipient], let target = sessions[targetSessionID] {
             logger.debug("routing envelope live", metadata: [
                 "type": .string(envelope.type.rawValue),
                 "from": .string(String(senderRoutingID.prefix(16))),
                 "to": .string(String(recipient.prefix(16))),
             ])
-            try? await target.socket.send(raw)
-            return
+            do {
+                try await target.socket.send(raw)
+                deliveredLive = true
+            } catch {
+                logger.debug("live write failed; envelope remains queued", metadata: [
+                    "error": "\(error)",
+                    "to": .string(String(recipient.prefix(16))),
+                ])
+            }
         }
 
-        // Offline: queue into the recipient inbox (quota-capped), then fire
-        // the content-free push hook — only when queueing, never when live
-        // delivering (PLAN §8). Calls wake the device with a VoIP push (M6).
-        do {
-            try await inbox.enqueue(
-                routingID: recipient,
-                envelope: envelope,
-                maxInbox: config.maxInbox
-            )
-        } catch InboxError.quotaExceeded {
-            await sendError(socket, .quota, detail: "recipient inbox full")
-            return
-        } catch {
-            logger.error("inbox enqueue failed", metadata: ["error": "\(error)"])
-            await sendError(socket, .badEnvelope, detail: "could not queue envelope")
-            return
+        // 4. Coalesced push: at most one wake per window per recipient, and
+        //    only when nothing reached the device live (PLAN-v5 §5.5).
+        if !deliveredLive, inserted {
+            let now = Date()
+            let lastPush = lastPushAt[recipient]
+            let depth = await inbox.count(routingID: recipient)
+            let isOnlyMail = depth <= 1
+            let windowElapsed = lastPush.map { now.timeIntervalSince($0) >= Double(config.pushCoalesceSeconds) } ?? true
+            if isOnlyMail || windowElapsed {
+                lastPushAt[recipient] = now
+                await push.notifyOffline(routingID: recipient, kind: envelope.type == .call ? .voip : .alert)
+            }
         }
-        await push.notifyOffline(routingID: recipient, kind: envelope.type == .call ? .voip : .alert)
-        logger.debug("envelope queued for offline recipient", metadata: [
-            "type": .string(envelope.type.rawValue),
-            "from": .string(String(senderRoutingID.prefix(16))),
-            "to": .string(String(recipient.prefix(16))),
-        ])
     }
 
-    private func sendError(_ socket: any ClientSocket, _ code: RelayErrorFrame, detail: String = "") async {
-        try? await socket.send(code.data(detail: detail))
+    private func sendError(
+        _ socket: any ClientSocket,
+        _ code: RelayErrorFrame,
+        ref: String? = nil,
+        retryAfterMs: Int? = nil,
+        detail: String = ""
+    ) async {
+        if let data = try? code.frame(ref: ref, retryAfterMs: retryAfterMs, detail: detail).encoded() {
+            try? await socket.send(data)
+        }
     }
 }

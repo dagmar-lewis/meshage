@@ -26,6 +26,8 @@ actor RegistrationStore {
     private let root: URL
     private var records: [String: RegistrationRecord] = [:]
     private var loaded = false
+    /// Identities whose in-memory daily counter changed since the last flush.
+    private var dirty: Set<String> = []
 
     private static let dayFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -77,6 +79,10 @@ actor RegistrationStore {
     /// Count one routed message against the per-identity daily cap (PLAN §12).
     /// Returns `false` when the identity is over `dailyLimit` for today (or is
     /// not registered, so it cannot be accounted).
+    ///
+    /// Counter writes stay in memory and are flushed by `flushCounters` —
+    /// persisting a JSON file per routed message put a write on every send's
+    /// hot path.
     func recordMessage(_ routingID: String, dailyLimit: Int, at now: Date = Date()) -> Bool {
         guard var record = currentRecord(routingID) else { return false }
         let day = Self.dayString(now)
@@ -87,8 +93,21 @@ actor RegistrationStore {
         guard record.dailyMessageCount < dailyLimit else { return false }
         record.dailyMessageCount += 1
         records[routingID] = record
-        try? persist(record)
+        dirty.insert(routingID)
         return true
+    }
+
+    /// Persist records whose daily counters changed since the last flush
+    /// (called by the TTL sweep). A crash can lose up to one sweep interval of
+    /// counter progress — acceptable for an abuse-control bound.
+    func flushCounters() {
+        let pending = dirty
+        dirty.removeAll()
+        for routingID in pending {
+            if let record = records[routingID] {
+                try? persist(record)
+            }
+        }
     }
 
     // MARK: Internals

@@ -42,14 +42,16 @@ enum TestSupport {
         return envelope
     }
 
-    /// Decode a relay error frame `{"relayError":..., "detail":...}`.
-    static func relayError(from data: Data) throws -> (code: String, detail: String) {
+    /// Decode a relay error frame `{"relayError":..., "ref":..., "detail":..., "retryAfterMs":...}`.
+    static func relayError(from data: Data) throws -> (code: String, detail: String, ref: String?, retryAfterMs: Int?) {
         struct Frame: Codable {
             let relayError: String
-            let detail: String
+            let detail: String?
+            let ref: String?
+            let retryAfterMs: Int?
         }
         let frame = try JSONDecoder().decode(Frame.self, from: data)
-        return (frame.relayError, frame.detail)
+        return (frame.relayError, frame.detail ?? "", frame.ref, frame.retryAfterMs)
     }
 }
 
@@ -102,9 +104,14 @@ actor MockClientSocket: ClientSocket {
 /// Push-hook double that records which routing IDs were notified (and why).
 actor RecordingPushNotifier: PushNotifying {
     private var notified: [(String, PushNotifyKind)] = []
+    private var registrations: [(String, RelayPushToken)] = []
 
     func notifyOffline(routingID: String, kind: PushNotifyKind) async {
         notified.append((routingID, kind))
+    }
+
+    func registerToken(routingID: String, token: RelayPushToken) async {
+        registrations.append((routingID, token))
     }
 
     var recorded: [(String, PushNotifyKind)] {
@@ -113,5 +120,9 @@ actor RecordingPushNotifier: PushNotifying {
 
     var routingIDs: [String] {
         notified.map(\.0)
+    }
+
+    var registeredTokens: [(String, RelayPushToken)] {
+        registrations
     }
 }
