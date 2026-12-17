@@ -47,7 +47,10 @@ final class CallService: ObservableObject {
 
     /// The one live call, for UI.
     struct CallInfo: Identifiable, Equatable {
-        let id: String
+        /// Signaling correlation id. Becomes the REAL callID once the sealed
+        /// offer lands (a placeholder ring starts with a synthetic id while
+        /// the CallKit-reported UUID stays stable via `callKitUUID`).
+        var id: String
         var peerRoutingID: String
         var peerAlias: String
         var convID: String
@@ -58,6 +61,17 @@ final class CallService: ObservableObject {
         var isMuted = false
         /// Whether we are currently *sending* camera video.
         var isSendingVideo: Bool
+        /// CallKit UUID reported to the system — differs from `id` when the
+        /// call started as a placeholder ring (VoIP push landed before the
+        /// sealed offer revealed the real callID, PLAN-v5 §6.5).
+        var callKitUUID: UUID?
+        /// True between the push-wake placeholder ring and the offer landing.
+        var isPlaceholderIncoming = false
+
+        /// The UUID CallKit knows this call by.
+        var systemCallUUID: UUID {
+            callKitUUID ?? UUID(uuidString: id) ?? UUID()
+        }
 
         /// When the full-screen call screen should be up (all but a ringing
         /// incoming call — CallKit owns that screen).
@@ -118,7 +132,8 @@ final class CallService: ObservableObject {
             video: video,
             phase: .offering,
             connectedAt: nil,
-            isSendingVideo: video
+            isSendingVideo: video,
+            callKitUUID: UUID(uuidString: callID)
         )
         ringTimeout = Task { [weak self] in
             try? await Task.sleep(for: .seconds(45))
@@ -141,7 +156,10 @@ final class CallService: ObservableObject {
         }
         guard let session = try? WebRTCCallSession(
             sendsVideo: video,
-            iceServers: WebRTCCallSession.iceServers(from: { self.store.setting($0) }),
+            iceServers: WebRTCCallSession.iceServers(
+                from: { self.store.setting($0) },
+                welcome: messages?.relayClient?.welcome
+            ),
             callbacks: mediaCallbacks(callID: callID)
         ) else {
             endCallLocally(reason: .failed("media stack unavailable"))
@@ -191,9 +209,46 @@ final class CallService: ObservableObject {
         }
     }
 
+    /// VoIP push landed before the offer (content-free, PLAN-v5 §6.5): ring
+    /// through CallKit IMMEDIATELY with placeholder details — Apple requires
+    /// prompt reporting after a VoIP push, and blesses updating the caller
+    /// info once fetched. `handleOffer` fills in the real caller.
+    func ringForPush() {
+        guard currentCall == nil else { return }
+        let callID = UUID().uuidString
+        currentCall = CallInfo(
+            id: callID,
+            peerRoutingID: "",
+            peerAlias: "Meshage",
+            convID: "",
+            isOutgoing: false,
+            video: false,
+            phase: .incoming,
+            connectedAt: nil,
+            isSendingVideo: false,
+            callKitUUID: UUID(uuidString: callID),
+            isPlaceholderIncoming: true
+        )
+        remoteVideoTrack = nil
+        localVideoTrack = nil
+        ringTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(45))
+            self?.timeoutPlaceholder()
+        }
+        callKit.reportIncomingCall(uuid: UUID(uuidString: callID) ?? UUID(), alias: "Meshage", video: false)
+    }
+
+    /// Placeholder ring timeout: the offer never arrived (relay unreachable
+    /// or stale). End quietly — we don't know who called, so no call-log row.
+    private func timeoutPlaceholder() {
+        guard let info = currentCall, info.isPlaceholderIncoming else { return }
+        callKit.endActiveCall(uuidString: info.id)
+        clearCall()
+    }
+
     private func handleOffer(_ signal: CallSignal, senderBundle: IdentityPublicBundle, senderRoutingID: String) async {
         // Duplicate offer (direct + relay race).
-        guard currentCall == nil else {
+        guard currentCall == nil || currentCall?.isPlaceholderIncoming == true else {
             if currentCall?.id == signal.callID { return }
             await sendSignal(CallSignal(callID: signal.callID, kind: .busy, media: .init(video: false), ts: nowMs()), to: senderBundle)
             return
@@ -210,27 +265,42 @@ final class CallService: ObservableObject {
 
         let alias = store.contact(routingID: senderRoutingID)?.alias ?? "Unknown"
         let conv = store.conversation(peerRoutingID: senderRoutingID)
-        let info = CallInfo(
-            id: signal.callID,
-            peerRoutingID: senderRoutingID,
-            peerAlias: alias,
-            convID: conv?.id ?? "",
-            isOutgoing: false,
-            video: signal.media.video,
-            phase: .incoming,
-            connectedAt: nil,
-            isSendingVideo: signal.media.video
-        )
-        currentCall = info
-        pendingIncoming = (signal, senderBundle, senderRoutingID)
-        remoteVideoTrack = nil
-        localVideoTrack = nil
 
+        if let placeholder = currentCall, placeholder.isPlaceholderIncoming {
+            // Fill in the already-ringing CallKit call (same system UUID).
+            currentCall?.id = signal.callID
+            currentCall?.peerRoutingID = senderRoutingID
+            currentCall?.peerAlias = alias
+            currentCall?.convID = conv?.id ?? ""
+            currentCall?.video = signal.media.video
+            currentCall?.isSendingVideo = signal.media.video
+            currentCall?.isPlaceholderIncoming = false
+            callKit.updateIncomingCall(
+                uuidString: placeholder.systemCallUUID.uuidString,
+                alias: alias,
+                video: signal.media.video
+            )
+        } else {
+            let info = CallInfo(
+                id: signal.callID,
+                peerRoutingID: senderRoutingID,
+                peerAlias: alias,
+                convID: conv?.id ?? "",
+                isOutgoing: false,
+                video: signal.media.video,
+                phase: .incoming,
+                connectedAt: nil,
+                isSendingVideo: signal.media.video,
+                callKitUUID: UUID(uuidString: signal.callID)
+            )
+            currentCall = info
+            callKit.reportIncomingCall(uuid: UUID(uuidString: signal.callID) ?? UUID(), alias: alias, video: signal.media.video)
+        }
+        pendingIncoming = (signal, senderBundle, senderRoutingID)
         ringTimeout = Task { [weak self] in
             try? await Task.sleep(for: .seconds(45))
             self?.timeoutIncoming()
         }
-        callKit.reportIncomingCall(uuid: UUID(uuidString: signal.callID) ?? UUID(), alias: alias, video: signal.media.video)
     }
 
     /// User answered (CallKit action or in-app UI).
@@ -249,7 +319,10 @@ final class CallService: ObservableObject {
             }
             guard let session = try? WebRTCCallSession(
                 sendsVideo: info.video,
-                iceServers: WebRTCCallSession.iceServers(from: { self.store.setting($0) }),
+                iceServers: WebRTCCallSession.iceServers(
+                    from: { self.store.setting($0) },
+                    welcome: messages?.relayClient?.welcome
+                ),
                 callbacks: mediaCallbacks(callID: info.id)
             ) else {
                 endCallLocally(reason: .failed("media stack unavailable"))
@@ -279,12 +352,16 @@ final class CallService: ObservableObject {
 
     /// User declined (CallKit action or in-app UI).
     func declineCall() async {
-        guard let info = currentCall, info.phase == .incoming,
-              let pending = pendingIncoming else { return }
+        guard let info = currentCall, info.phase == .incoming else { return }
         ringTimeout?.cancel()
-        await sendSignal(CallSignal(callID: info.id, kind: .reject, media: .init(video: false), ts: nowMs()), to: pending.senderBundle)
-        writeCallLog(info: info, state: .declined, durationMs: 0)
-        callKit.endActiveCall(uuidString: info.id)
+        if let pending = pendingIncoming {
+            await sendSignal(CallSignal(callID: info.id, kind: .reject, media: .init(video: false), ts: nowMs()), to: pending.senderBundle)
+        }
+        // A declined placeholder (offer never landed) has nobody to signal.
+        if !info.isPlaceholderIncoming {
+            writeCallLog(info: info, state: .declined, durationMs: 0)
+        }
+        callKit.endActiveCall(uuidString: info.systemCallUUID.uuidString)
         clearCall()
     }
 
@@ -319,7 +396,15 @@ final class CallService: ObservableObject {
     }
 
     private func handleRemoteCandidate(_ signal: CallSignal) {
-        // Reserved for trickle upgrades; v1 candidates ride inside the SDP.
+        // Trickle ICE (PLAN-v5 §6.5): candidates arrive as .ice signals.
+        guard let json = signal.candidate, let data = json.data(using: .utf8),
+              let candidate = try? JSONDecoder().decode(SerializedCandidate.self, from: data) else { return }
+        let rtc = RTCIceCandidate(
+            sdp: candidate.sdp,
+            sdpMLineIndex: candidate.index,
+            sdpMid: candidate.mid
+        )
+        mediaSession?.addRemoteCandidate(rtc)
     }
 
     private func handleRemoteHangup(callID: String) {
@@ -336,7 +421,7 @@ final class CallService: ObservableObject {
         default:
             break
         }
-        callKit.endActiveCall(uuidString: info.id)
+        callKit.endActiveCall(uuidString: info.systemCallUUID.uuidString)
         mediaSession?.close()
         mediaSession = nil
         clearCall()
@@ -346,7 +431,7 @@ final class CallService: ObservableObject {
         guard let info = currentCall, info.id == callID, info.isOutgoing else { return }
         ringTimeout?.cancel()
         writeCallLog(info: info, state: .declined, durationMs: 0)
-        callKit.endActiveCall(uuidString: info.id)
+        callKit.endActiveCall(uuidString: info.systemCallUUID.uuidString)
         mediaSession?.close()
         mediaSession = nil
         clearCall()
@@ -358,17 +443,20 @@ final class CallService: ObservableObject {
     func hangUp() async {
         guard let info = currentCall else { return }
         ringTimeout?.cancel()
-        if let contact = store.contact(routingID: info.peerRoutingID), let peerBundle = contact.identity {
+        if !info.isPlaceholderIncoming,
+           let contact = store.contact(routingID: info.peerRoutingID), let peerBundle = contact.identity {
             await sendSignal(CallSignal(callID: info.id, kind: .hangup, media: .init(video: false), ts: nowMs()), to: peerBundle)
         }
-        writeCallLog(
-            info: info,
-            state: info.connectedAt == nil
-                ? (info.isOutgoing ? .unavailable : .missed)
-                : .completed,
-            durationMs: elapsedMs(info)
-        )
-        callKit.endActiveCall(uuidString: info.id)
+        if !info.isPlaceholderIncoming {
+            writeCallLog(
+                info: info,
+                state: info.connectedAt == nil
+                    ? (info.isOutgoing ? .unavailable : .missed)
+                    : .completed,
+                durationMs: elapsedMs(info)
+            )
+        }
+        callKit.endActiveCall(uuidString: info.systemCallUUID.uuidString)
         mediaSession?.close()
         mediaSession = nil
         clearCall()
@@ -395,7 +483,7 @@ final class CallService: ObservableObject {
         default:
             writeCallLog(info: info, state: .failed, durationMs: 0)
         }
-        callKit.endActiveCall(uuidString: info.id)
+        callKit.endActiveCall(uuidString: info.systemCallUUID.uuidString)
         mediaSession?.close()
         mediaSession = nil
         clearCall()
@@ -442,10 +530,30 @@ final class CallService: ObservableObject {
             onLocalDescription: { [weak self] sdp, dtls in
                 Task { await self?.handleLocalDescription(callID: callID, sdp: sdp, dtls: dtls) }
             },
+            onLocalCandidate: { [weak self] candidate in
+                self?.sendIceCandidate(candidate, callID: callID)
+            },
             onRemoteVideoTrack: { [weak self] track in
                 self?.remoteVideoTrack = RTCVideoTrackProxy(track: track)
             }
         )
+    }
+
+    /// Wire form for one trickled candidate (CallSignal.candidate JSON).
+    struct SerializedCandidate: Codable {
+        let sdp: String
+        let mid: String?
+        let index: Int32
+    }
+
+    private func sendIceCandidate(_ candidate: RTCIceCandidate, callID: String) {
+        guard let info = currentCall, info.id == callID,
+              let peerBundle = store.contact(routingID: info.peerRoutingID)?.identity else { return }
+        let serialized = SerializedCandidate(sdp: candidate.sdp, mid: candidate.sdpMid, index: candidate.sdpMLineIndex)
+        let json = (try? JSONEncoder().encode(serialized)).flatMap { String(data: $0, encoding: .utf8) }
+        Task {
+            await sendSignal(CallSignal(callID: callID, kind: .ice, media: .init(video: info.video), ts: nowMs(), candidate: json), to: peerBundle)
+        }
     }
 
     private func handleLocalDescription(callID: String, sdp: String, dtls: String) async {

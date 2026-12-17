@@ -331,6 +331,12 @@ final class RelayClient: ObservableObject {
         try await socket.send(RelayFrame.ack(ids: ids).encoded())
     }
 
+    /// relayPushToken — bind a push token to the AUTHENTICATED identity
+    /// (PLAN-v5 §5.5). The relay forwards it to the push gateway internally.
+    func sendPushToken(kind: String, token: String) async throws {
+        try await socket.send(RelayFrame.pushToken(RelayPushToken(kind: kind, token: token)).encoded())
+    }
+
     // MARK: Blobs
 
     /// Dedicated session for blob uploads — the delegate reports send progress

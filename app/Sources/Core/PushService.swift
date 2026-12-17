@@ -42,7 +42,16 @@ final class PushService: ObservableObject {
         voipRegistry = registry
     }
 
+    /// v5: push tokens bind over the authenticated relay socket (relayPushToken →
+    /// gateway /register, PLAN-v5 §5.5) — the app never sees the gateway URL.
+    /// Set by the composition root; when nil the legacy direct-HTTP path runs.
+    var relayTokenSender: ((_ kind: String, _ token: String) -> Void)?
+
     func pushTokenRegistration(token: String, kind: String) {
+        if let relayTokenSender {
+            relayTokenSender(kind, token)
+            return
+        }
         guard let routingID = UserDefaults.standard.string(forKey: "identity.routingID"),
               let gatewayURL = store.setting("push.gatewayURL") else { return }
 

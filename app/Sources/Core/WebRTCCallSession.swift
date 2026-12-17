@@ -10,9 +10,12 @@ struct CallMediaCallbacks {
     var onIceConnected: () -> Void = {}
     /// ICE failed (post-offer/answer) — the call cannot continue.
     var onIceFailed: (String) -> Void = { _ in }
-    /// Local description ready and ICE gathering complete (v1 non-trickle):
-    /// (SDP text, DTLS-SRTP cert fingerprint hex) to send in offer/answer.
+    /// Local description ready — sent immediately; candidates trickle after
+    /// (v5 trickle ICE, PLAN-v5 §6.5: the old 2 s gather wait added setup
+    /// latency and discarded late candidates on hard NATs).
     var onLocalDescription: (String, String) -> Void = { _, _ in }
+    /// One local ICE candidate, trickling (serialized as CallSignal.candidate).
+    var onLocalCandidate: (RTCIceCandidate) -> Void = { _ in }
     /// Remote video track appeared (incoming/answered video).
     var onRemoteVideoTrack: (RTCVideoTrack) -> Void = { _ in }
 }
@@ -71,7 +74,9 @@ final class WebRTCCallSession: NSObject {
         let config = RTCConfiguration()
         config.iceServers = iceServers
         config.sdpSemantics = .unifiedPlan
-        config.continualGatheringPolicy = .gatherOnce
+        // Trickle ICE: candidates stream out via onLocalCandidate as they are
+        // gathered instead of waiting for a complete gather (PLAN-v5 §6.5).
+        config.continualGatheringPolicy = .gatherContinually
 
         guard let pc = Self.factory.peerConnection(
             with: config,
@@ -177,7 +182,7 @@ final class WebRTCCallSession: NSObject {
                 guard let sdp else { return }
                 self.peerConnection.setLocalDescription(sdp) { [weak self] error in
                     Task { @MainActor in
-                        self?.beginGatherWait(isOffer: true, fallback: sdp)
+                        self?.beginTrickleDescription(fallback: sdp)
                     }
                 }
             }
@@ -205,7 +210,7 @@ final class WebRTCCallSession: NSObject {
                         guard let sdp else { return }
                         self.peerConnection.setLocalDescription(sdp) { [weak self] _ in
                             Task { @MainActor in
-                                self?.beginGatherWait(isOffer: false, fallback: sdp)
+                                self?.beginTrickleDescription(fallback: sdp)
                             }
                         }
                     }
@@ -226,6 +231,11 @@ final class WebRTCCallSession: NSObject {
                 // ICE connection continues via delegate notifications.
             }
         }
+    }
+
+    /// Apply a trickled remote candidate (`.ice` signal).
+    func addRemoteCandidate(_ candidate: RTCIceCandidate) {
+        peerConnection.add(candidate) { _ in }
     }
 
     /// Verify the remote SDP's DTLS fingerprints against the value that rode
@@ -254,22 +264,18 @@ final class WebRTCCallSession: NSObject {
         peerConnection.close()
     }
 
-    // MARK: Gather wait (non-trickle v1)
+    // MARK: Description (trickle ICE — PLAN-v5 §6.5)
 
     private var gatherWaitTask: Task<Void, Never>?
 
-    /// Wait (bounded) for ICE gathering to complete, then hand the final local
-    /// description to the caller. Falls back to the pre-gather SDP after the
-    /// timeout — some networks stall gathering on unavailable candidate types.
-    private func beginGatherWait(isOffer: Bool, fallback: RTCSessionDescription) {
+    /// Hand the local description to the caller immediately after
+    /// setLocalDescription; candidates follow via onLocalCandidate. The old
+    /// code waited up to 2 s for a complete gather and fell back to a
+    /// possibly candidate-less SDP on stalled networks.
+    private func beginTrickleDescription(fallback: RTCSessionDescription) {
         gatherWaitTask?.cancel()
         gatherWaitTask = Task { [weak self] in
             guard let self else { return }
-            let deadline = ContinuousClock.now + .seconds(2)
-            while peerConnection.iceGatheringState != .complete {
-                if Task.isCancelled || ContinuousClock.now > deadline { break }
-                try? await Task.sleep(for: .milliseconds(100))
-            }
             let final = peerConnection.localDescription ?? fallback
             guard let dtls = CallSignal.dtlsFingerprint(inSDP: final.sdp) else {
                 callbacks.onIceFailed("local SDP has no DTLS fingerprint")
@@ -279,28 +285,22 @@ final class WebRTCCallSession: NSObject {
         }
     }
 
-    /// ICE servers from settings (M6 D4): explicit override beats the relay-
-    /// derived STUN; TURN credentials optional.
-    static func iceServers(from settings: (String) -> String?) -> [RTCIceServer] {
-        var servers: [RTCIceServer] = []
-
+    /// ICE servers (M6 D4 → PLAN-v5 §6.5): the explicit JSON override wins;
+    /// otherwise the relay's welcome frame (STUN + time-limited TURN creds —
+    /// the one-URL contract); otherwise STUN derived from the relay host.
+    static func iceServers(from settings: (String) -> String?, welcome: RelayWelcome?) -> [RTCIceServer] {
         if let json = settings("call.iceServersJSON"),
-           let data = json.data(using: .utf8),
-           let urls = try? JSONDecoder().decode([String].self, from: data), !urls.isEmpty {
-            servers.append(RTCIceServer(urlStrings: urls))
-        } else if let relayURL = settings("relay.url"), let url = URL(string: relayURL), let host = url.host {
-            // The shipped coturn (deploy/) answers STUN on the relay host.
-            servers.append(RTCIceServer(urlStrings: ["stun:\(host):3478"]))
+           let urls = try? JSONDecoder().decode([String].self, from: Data(json.utf8)), !urls.isEmpty {
+            return [RTCIceServer(urlStrings: urls)]
         }
-
-        if let turnURL = settings("call.turnURL").nonEmptyIfPresent {
-            // Password-type long-term credentials (matches the coturn deploy).
-            let server = RTCIceServer(
-                urlStrings: [turnURL],
-                username: settings("call.turnUsername"),
-                credential: settings("call.turnCredential")
-            )
-            servers.append(server)
+        if let relayServers = welcome?.iceServers, !relayServers.isEmpty {
+            return relayServers.map { server in
+                RTCIceServer(urlStrings: server.urls, username: server.username, credential: server.credential)
+            }
+        }
+        var servers: [RTCIceServer] = []
+        if let relayURL = settings("relay.url"), let url = URL(string: relayURL), let host = url.host {
+            servers.append(RTCIceServer(urlStrings: ["stun:\(host):3478"]))
         }
         return servers
     }
@@ -333,7 +333,9 @@ extension WebRTCCallSession: RTCPeerConnectionDelegate {
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {}
 
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
-        // v1 non-trickle: candidates are embedded in the gathered SDP.
+        Task { @MainActor in
+            self.callbacks.onLocalCandidate(candidate)
+        }
     }
 
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
@@ -368,13 +370,8 @@ enum CallError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case let .mediaSetup(detail): return detail
+        case let .mediaSetup(detail):
+            return detail
         }
-    }
-}
-
-private extension Optional where Wrapped == String {
-    var nonEmptyIfPresent: String? {
-        flatMap { $0.isEmpty ? nil : $0 }
     }
 }

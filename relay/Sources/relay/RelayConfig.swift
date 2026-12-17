@@ -31,6 +31,14 @@ struct RelayConfig: Sendable {
     var pushRegisterSecret: String?
     /// `RELAY_PUBLIC_URL` — public https URL of this relay, advertised in push payloads.
     var publicURL: String?
+    /// `RELAY_TURN_SECRET` — enables TURN credentials in `relayWelcome` (PLAN-v5
+    /// §6.5): when set, the relay mints time-limited TURN REST credentials
+    /// (draft-uberti-behave-turn-rest-00) for the coturn sidecar, which shares
+    /// the same secret via `--use-auth-secret`. Unset = no TURN advertised.
+    var turnSecret: String?
+    /// `RELAY_TURN_TTL_SECONDS` — credential lifetime. Allocations outlive
+    /// credential expiry, so 10 minutes comfortably covers call setup.
+    var turnTTLSeconds: Int = 600
     /// `RELAY_DAILY_MESSAGE_LIMIT` — per-identity routed-message cap per UTC day (PLAN §12).
     var dailyMessageLimit: Int = 5000
     /// `RELAY_HEARTBEAT_INTERVAL_SECONDS` — server WebSocket ping cadence. A connection
@@ -73,6 +81,12 @@ struct RelayConfig: Sendable {
     /// local runs still work end-to-end.
     var effectivePublicURL: String { publicURL ?? "http://localhost:\(port)" }
 
+    /// Hostname of `publicURL`, for STUN/TURN URLs in the welcome frame.
+    var publicHost: String? {
+        guard let publicURL, let components = URLComponents(string: publicURL) else { return nil }
+        return components.host
+    }
+
     /// Parse configuration from a process-environment-shaped dictionary.
     /// Unknown/invalid values silently fall back to defaults — the relay must
     /// always boot.
@@ -89,6 +103,8 @@ struct RelayConfig: Sendable {
         c.pushSharedSecret = env["RELAY_PUSH_SHARED_SECRET"].nonEmpty
         c.pushRegisterSecret = env["RELAY_PUSH_REGISTER_SECRET"].nonEmpty
         c.publicURL = env["RELAY_PUBLIC_URL"].nonEmpty
+        c.turnSecret = env["RELAY_TURN_SECRET"].nonEmpty
+        c.turnTTLSeconds = env.int("RELAY_TURN_TTL_SECONDS") ?? c.turnTTLSeconds
         c.dailyMessageLimit = env.int("RELAY_DAILY_MESSAGE_LIMIT") ?? c.dailyMessageLimit
         c.heartbeatIntervalSeconds = env.int("RELAY_HEARTBEAT_INTERVAL_SECONDS") ?? c.heartbeatIntervalSeconds
         c.authTimeoutSeconds = env.int("RELAY_AUTH_TIMEOUT_SECONDS") ?? c.authTimeoutSeconds

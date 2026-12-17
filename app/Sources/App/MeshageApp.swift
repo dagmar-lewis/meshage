@@ -71,6 +71,10 @@ final class AppEnvironment: ObservableObject {
         push.incomingVoIPPush = { [weak self] callID in
             self?.handleVoIPPush(callID: callID)
         }
+        // v5: push tokens bind over the authenticated relay socket (PLAN-v5 §5.5).
+        push.relayTokenSender = { [weak messages] kind, token in
+            Task { try? await messages?.relayClient?.sendPushToken(kind: kind, token: token) }
+        }
         AppDelegate.environment = self
     }
 
@@ -110,12 +114,15 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
-    /// VoIP push landed (M6 D5): content-free, so the offer itself arrives
-    /// via the relay fetch that `startServices()` triggers; CallService rings
-    /// through CallKit the moment it decrypts.
+    /// VoIP push landed (PLAN-v5 §6.5): ring through CallKit immediately with
+    /// placeholder details (Apple requires prompt reporting) while the relay
+    /// fetch that delivers the sealed offer runs in parallel — `handleOffer`
+    /// then fills in the real caller via reportCall(with:updated:).
     func handleVoIPPush(callID: String?) {
         startServices()
+        messages.ensureConnected()
         calls.noteIncomingPush(callID: callID)
+        calls.ringForPush()
     }
 
     /// Debug/verification hook (matches the existing `-debug.*` launch-argument

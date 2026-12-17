@@ -79,6 +79,13 @@ actor MockClientSocket: ClientSocket {
     var isClosed: Bool { closed }
     var frameCount: Int { sent.count }
 
+    /// Clear the recorded frames — the test auth helpers reset after the
+    /// challenge + welcome so per-test indices start at the first application
+    /// frame (index 0).
+    func resetFrames() {
+        sent.removeAll()
+    }
+
     /// Bounded poll until at least `count` frames arrived (hub work happens
     /// on the hub actor; this avoids continuation plumbing in tests).
     func waitForFrames(_ count: Int, timeout: Duration = .seconds(5)) async -> Bool {

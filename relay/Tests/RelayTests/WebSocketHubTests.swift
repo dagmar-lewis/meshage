@@ -16,7 +16,9 @@ import Testing
     }
 
     /// Drive the hub's auth handshake for one client: accept → challenge →
-    /// signed hello echo. Returns the mock socket.
+    /// signed hello echo. Returns the mock socket with the challenge and the
+    /// post-auth welcome frame cleared, so per-test frame indices start at
+    /// the first application frame (0).
     private func auth(_ hub: WebSocketHub, _ keystore: SoftwareIdentityKeystore, corruptSignature: Bool = false, echoWrongBody: Bool = false) async throws -> MockClientSocket {
         let socket = MockClientSocket()
         await hub.accept(socket: socket)
@@ -35,19 +37,40 @@ import Testing
             hello.sig = Data([0x30, 0x00])
         }
         await hub.handleFrame(try hello.encoded(), from: socket)
+        if !corruptSignature, !echoWrongBody {
+            // v5 welcome (PLAN-v5 §4.3) — absorbed here, asserted in its own tests.
+            _ = await socket.waitForFrames(2)
+            await socket.resetFrames()
+        }
         return socket
     }
 
     @Test func authSucceedsWithValidSignedHello() async throws {
         let services = makeServices()
         let alice = SoftwareIdentityKeystore()
-        let socket = try await auth(services.hub, alice)
+        let socket = MockClientSocket()
+        await services.hub.accept(socket: socket)
+        _ = await socket.waitForFrames(1)
+        let challenge = try Envelope.decode(await socket.frames[0])
+        var hello = Envelope(type: .hello, sender: alice.publicBundle.base64, body: challenge.body)
+        try hello.sign(with: alice)
+        await services.hub.handleFrame(try hello.encoded(), from: socket)
+
         let routingID = await services.hub.authedRoutingID(for: socket)
         let expected = Fingerprint.routingID(for: alice.publicBundle)
         #expect(routingID == expected)
         // Signed hello doubles as registration (PLAN §7).
         #expect(await services.hub.connectedRoutingIDs() == [expected])
         #expect(await services.registrations.isRegistered(expected))
+        // v5 welcome: pagination only by default (no public URL → no ICE).
+        #expect(await socket.waitForFrames(1))
+        let welcome = try RelayFrame.decode(await socket.frames[1])
+        guard case let .welcome(w) = welcome else {
+            Issue.record("expected welcome, got \(welcome)")
+            return
+        }
+        #expect(w.features == ["pagination"])
+        #expect(w.iceServers == nil)
     }
 
     @Test func authFailsWithCorruptSignatureAndCloses() async throws {
@@ -78,18 +101,18 @@ import Testing
         let message = try TestSupport.signedEnvelope(from: alice, type: .msg, to: bob.publicBundle, body: Data("ciphertext".utf8))
         await services.hub.handleFrame(try message.encoded(), from: aliceSocket)
 
-        let delivered = await bobSocket.waitForFrames(2)
+        let delivered = await bobSocket.waitForFrames(1)
         #expect(delivered)
         let frames = await bobSocket.frames
-        let received = try Envelope.decode(frames[1])
+        let received = try Envelope.decode(frames[0])
         #expect(received == message)
         // STORE FIRST (PLAN-v5 §4.2): even live delivery queues the envelope
         // until the recipient acks it after persisting.
         let bobRoutingID = Fingerprint.routingID(for: bob.publicBundle)
         #expect(await services.inbox.count(routingID: bobRoutingID) == 1)
         // Alice gets the durable confirmation — this is "sent", not the write.
-        #expect(await aliceSocket.waitForFrames(2))
-        guard case let .received(id) = try RelayFrame.decode(await aliceSocket.frames[1]) else {
+        #expect(await aliceSocket.waitForFrames(1))
+        guard case let .received(id) = try RelayFrame.decode(await aliceSocket.frames[0]) else {
             Issue.record("expected relayReceived")
             return
         }
@@ -114,8 +137,8 @@ import Testing
         #expect(await services.inbox.count(routingID: bobRoutingID) == 1)
         // Both attempts are confirmed (the retry re-confirms), no error frames.
         let frames = await aliceSocket.frames
-        #expect(frames.count == 3) // challenge + 2 × relayReceived
-        let confirmations = try frames.dropFirst().map { try RelayFrame.decode($0) }
+        #expect(frames.count == 2) // 2 × relayReceived
+        let confirmations = try frames.map { try RelayFrame.decode($0) }
         #expect(confirmations.allSatisfy { $0 == .received(id: message.id) })
     }
 
@@ -132,10 +155,10 @@ import Testing
         let carolRoutingID = Fingerprint.routingID(for: carol.publicBundle)
         #expect(await services.inbox.count(routingID: carolRoutingID) == 1)
         #expect(await recorder.routingIDs == [carolRoutingID])
-        // Alice's frames: challenge + relayReceived — no error frames.
-        #expect(await aliceSocket.waitForFrames(2))
-        #expect(await aliceSocket.frameCount == 2)
-        let confirmation = try RelayFrame.decode(await aliceSocket.frames[1])
+        // Alice's frames: relayReceived only — no error frames.
+        #expect(await aliceSocket.waitForFrames(1))
+        #expect(await aliceSocket.frameCount == 1)
+        let confirmation = try RelayFrame.decode(await aliceSocket.frames[0])
         #expect(confirmation == .received(id: message.id))
     }
 
@@ -172,11 +195,11 @@ import Testing
         await services.hub.handleFrame(try first.encoded(), from: aliceSocket)
         await services.hub.handleFrame(try second.encoded(), from: aliceSocket)
 
-        #expect(await aliceSocket.waitForFrames(3))
+        #expect(await aliceSocket.waitForFrames(2))
         let frames = await aliceSocket.frames
-        let firstConfirmation = try RelayFrame.decode(frames[1])
+        let firstConfirmation = try RelayFrame.decode(frames[0])
         #expect(firstConfirmation == .received(id: first.id))
-        let err = try TestSupport.relayError(from: frames[2])
+        let err = try TestSupport.relayError(from: frames[1])
         #expect(err.code == "quota")
         #expect(err.ref == second.id)
         #expect(err.retryAfterMs != nil)
@@ -199,12 +222,12 @@ import Testing
         await services.hub.handleFrame(try fetch.encoded(), from: bobSocket)
 
         // 2 queued + 1 sentinel.
-        let done = await bobSocket.waitForFrames(4)
+        let done = await bobSocket.waitForFrames(3)
         #expect(done)
         let frames = await bobSocket.frames
-        let received = try Envelope.decode(frames[1])
-        let received2 = try Envelope.decode(frames[2])
-        let sentinel = try Envelope.decode(frames[3])
+        let received = try Envelope.decode(frames[0])
+        let received2 = try Envelope.decode(frames[1])
+        let sentinel = try Envelope.decode(frames[2])
         #expect(received.body == Data("1".utf8))
         #expect(received2.body == Data("2".utf8))
         #expect(sentinel.type == .fetch)
@@ -227,7 +250,7 @@ import Testing
 
         #expect(await services.inbox.count(routingID: bobRoutingID) == 0)
         // No error frame in response to a successful bare ack.
-        #expect(await bobSocket.frameCount == 1)
+        #expect(await bobSocket.frameCount == 0)
     }
 
     @Test func typingAndRoutedAcksRejectedReceiptsRouted() async throws {
@@ -238,20 +261,20 @@ import Testing
 
         // typing is direct-transport-only (PLAN §5).
         await services.hub.handleFrame(try TestSupport.signedEnvelope(from: alice, type: .typing).encoded(), from: socket)
-        let typingErr = try TestSupport.relayError(from: await socket.frames[1])
+        let typingErr = try TestSupport.relayError(from: await socket.frames[0])
         #expect(typingErr.code == "unsupported-type")
 
         // Routed acks (with `to`) are also direct-transport-only.
         await services.hub.handleFrame(try TestSupport.signedEnvelope(from: alice, type: .ack, to: bob.publicBundle).encoded(), from: socket)
-        let ackErr = try TestSupport.relayError(from: await socket.frames[2])
+        let ackErr = try TestSupport.relayError(from: await socket.frames[1])
         #expect(ackErr.code == "unsupported-type")
 
         // Sealed receipts ARE routed since PLAN-v5 §6.3 (opaque to the relay);
         // offline recipient → queued + confirmed like any envelope.
         let receipt = try TestSupport.signedEnvelope(from: alice, type: .receipt, to: bob.publicBundle, body: Data("sealed".utf8))
         await services.hub.handleFrame(try receipt.encoded(), from: socket)
-        #expect(await socket.waitForFrames(4))
-        #expect(try RelayFrame.decode(await socket.frames[3]) == .received(id: receipt.id))
+        #expect(await socket.waitForFrames(3))
+        #expect(try RelayFrame.decode(await socket.frames[2]) == .received(id: receipt.id))
         let bobRoutingID = Fingerprint.routingID(for: bob.publicBundle)
         #expect(await services.inbox.count(routingID: bobRoutingID) == 1)
     }
@@ -265,7 +288,7 @@ import Testing
         let unsigned = Envelope(type: .msg, to: bob.publicBundle.base64, sender: alice.publicBundle.base64, body: Data("ct".utf8))
         await services.hub.handleFrame(try unsigned.encoded(), from: aliceSocket)
 
-        let err = try TestSupport.relayError(from: await aliceSocket.frames[1])
+        let err = try TestSupport.relayError(from: await aliceSocket.frames[0])
         #expect(err.code == "bad-sig")
         #expect(await services.inbox.count(routingID: Fingerprint.routingID(for: bob.publicBundle)) == 0)
     }
@@ -281,7 +304,7 @@ import Testing
         let big = try TestSupport.signedEnvelope(from: alice, type: .msg, to: bob.publicBundle, body: Data(repeating: 0xAB, count: 2048))
         await services.hub.handleFrame(try big.encoded(), from: socket)
 
-        let err = try TestSupport.relayError(from: await socket.frames[1])
+        let err = try TestSupport.relayError(from: await socket.frames[0])
         #expect(err.code == "too-large")
     }
 
@@ -291,7 +314,7 @@ import Testing
         let socket = try await auth(services.hub, alice)
 
         await services.hub.handleFrame(Data("not an envelope".utf8), from: socket)
-        let err = try TestSupport.relayError(from: await socket.frames[1])
+        let err = try TestSupport.relayError(from: await socket.frames[0])
         #expect(err.code == "bad-envelope")
     }
 
@@ -308,12 +331,12 @@ import Testing
         await services.hub.handleFrame(try first.encoded(), from: socket)
         await services.hub.handleFrame(try second.encoded(), from: socket)
 
-        #expect(await socket.waitForFrames(3))
+        #expect(await socket.waitForFrames(1))
         let frames = await socket.frames
         // First message was stored + confirmed; second hit the per-IP backstop.
-        let confirmation = try RelayFrame.decode(frames[1])
+        let confirmation = try RelayFrame.decode(frames[0])
         #expect(confirmation == .received(id: first.id))
-        let err = try TestSupport.relayError(from: frames[2])
+        let err = try TestSupport.relayError(from: frames[1])
         #expect(err.code == "rate")
         #expect(err.ref == second.id)
         // First message was routed; second was dropped.
@@ -333,10 +356,10 @@ import Testing
         await services.hub.handleFrame(try first.encoded(), from: socket)
         await services.hub.handleFrame(try second.encoded(), from: socket)
 
-        #expect(await socket.waitForFrames(3))
+        #expect(await socket.waitForFrames(1))
         let frames = await socket.frames
-        #expect(try RelayFrame.decode(frames[1]) == .received(id: first.id))
-        let err = try TestSupport.relayError(from: frames[2])
+        #expect(try RelayFrame.decode(frames[0]) == .received(id: first.id))
+        let err = try TestSupport.relayError(from: frames[1])
         #expect(err.code == "rate")
         #expect(err.ref == second.id)
         #expect(await services.inbox.count(routingID: Fingerprint.routingID(for: bob.publicBundle)) == 1)
@@ -349,7 +372,7 @@ import Testing
 
         let bad = try TestSupport.signedEnvelope(from: alice, type: .msg, to: nil, body: Data("x".utf8))
         await services.hub.handleFrame(try bad.encoded(), from: socket)
-        let err = try TestSupport.relayError(from: await socket.frames[1])
+        let err = try TestSupport.relayError(from: await socket.frames[0])
         #expect(err.code == "bad-recipient")
     }
 
@@ -362,7 +385,7 @@ import Testing
         try hello.sign(with: alice)
         await services.hub.handleFrame(try hello.encoded(), from: socket)
 
-        let err = try TestSupport.relayError(from: await socket.frames[1])
+        let err = try TestSupport.relayError(from: await socket.frames[0])
         #expect(err.code == "already-authed")
         #expect(!(await socket.isClosed))
     }
@@ -406,6 +429,48 @@ import Testing
 
     // MARK: Relay control frames (PLAN-v5 §4.3)
 
+    @Test func welcomeCarriesFeaturesAndTURNCredentials() async throws {
+        let services = makeServices { config in
+            config.publicURL = "https://chat.example.com"
+            config.turnSecret = "turnsekrit"
+            config.turnTTLSeconds = 600
+            config.pushGatewayURL = "http://push-gateway:8081"
+        }
+        let alice = SoftwareIdentityKeystore()
+        let socket = MockClientSocket()
+        await services.hub.accept(socket: socket)
+        _ = await socket.waitForFrames(1)
+        let challenge = try Envelope.decode(await socket.frames[0])
+        var hello = Envelope(type: .hello, sender: alice.publicBundle.base64, body: challenge.body)
+        try hello.sign(with: alice)
+        await services.hub.handleFrame(try hello.encoded(), from: socket)
+
+        #expect(await socket.waitForFrames(1))
+        guard case let .welcome(w) = try RelayFrame.decode(await socket.frames[1]) else {
+            Issue.record("expected welcome")
+            return
+        }
+        #expect(w.features.contains("pagination"))
+        #expect(w.features.contains("push"))
+        #expect(w.features.contains("turn"))
+        #expect(w.heartbeatIntervalMs == 30_000)
+        #expect(w.serverTimeMs > 0)
+        let servers = try #require(w.iceServers)
+        #expect(servers.count == 2)
+        #expect(servers[0].urls == ["stun:chat.example.com:3478"])
+        // TURN entry: expiry-timestamp username + HMAC credential the coturn
+        // sidecar can validate with the same secret (draft-uberti-behave-turn-rest).
+        let turn = servers[1]
+        let expiry = try #require(Int64(turn.username ?? ""))
+        #expect(expiry > Int64(Date().timeIntervalSince1970))
+        let expectedCredential = HMACSHA1.authenticate(
+            message: Data(turn.username!.utf8),
+            key: Data("turnsekrit".utf8)
+        ).base64EncodedString()
+        #expect(turn.credential == expectedCredential)
+        #expect(turn.urls.contains("turn:chat.example.com:3478?transport=udp"))
+    }
+
     @Test func relayFrameBeforeAuthIsRejected() async throws {
         let services = makeServices()
         let socket = MockClientSocket()
@@ -423,8 +488,8 @@ import Testing
         let socket = try await auth(services.hub, alice)
 
         await services.hub.handleFrame(try RelayFrame.ping.encoded(), from: socket)
-        #expect(await socket.waitForFrames(2))
-        #expect(try RelayFrame.decode(await socket.frames[1]) == .pong)
+        #expect(await socket.waitForFrames(1))
+        #expect(try RelayFrame.decode(await socket.frames[0]) == .pong)
     }
 
     @Test func relayFetchPagesAndReportsRemaining() async throws {
@@ -445,12 +510,12 @@ import Testing
         await services.hub.handleFrame(try RelayFrame.fetch(RelayFetchRequest(limit: 2)).encoded(), from: bobSocket)
 
         // 2 envelopes + fetched(remaining: 1); everything stays queued.
-        #expect(await bobSocket.waitForFrames(4))
+        #expect(await bobSocket.waitForFrames(3))
         let frames = await bobSocket.frames
-        let first = try Envelope.decode(frames[1])
-        let second = try Envelope.decode(frames[2])
+        let first = try Envelope.decode(frames[0])
+        let second = try Envelope.decode(frames[1])
         #expect([first, second].map(\.body).allSatisfy { $0 != nil })
-        #expect(try RelayFrame.decode(frames[3]) == .fetched(remaining: 1))
+        #expect(try RelayFrame.decode(frames[2]) == .fetched(remaining: 1))
         #expect(await services.inbox.count(routingID: bobRoutingID) == 3)
     }
 
@@ -494,7 +559,7 @@ import Testing
         let socket = try await auth(services.hub, alice)
 
         await services.hub.handleFrame(try RelayFrame.received(id: "x").encoded(), from: socket)
-        let err = try TestSupport.relayError(from: await socket.frames[1])
+        let err = try TestSupport.relayError(from: await socket.frames[0])
         #expect(err.code == "unsupported-type")
     }
 }

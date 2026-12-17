@@ -89,6 +89,11 @@ final class MessageService: ObservableObject {
     }
 
     func startRelay() {
+        // Decision D3: bake in the default relay for fresh installs (a user
+        // edit always wins — the default is applied once, by writing it).
+        if store.setting("relay.url") == nil, let fallback = RelayDefaults.defaultURL {
+            store.setSetting("relay.url", fallback)
+        }
         guard let urlString = store.setting("relay.url"), let url = URL(string: urlString) else { return }
         let client = RelayClient(url: url, keystore: { [identity] in identity.keystore })
         relayClient = client

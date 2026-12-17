@@ -303,47 +303,37 @@ struct EndpointsSettingsView: View {
     }
 }
 
-/// Call network settings (M6 D4): STUN derives from your relay by default;
-/// TURN is optional and only needed when both callers sit behind hard NATs.
+/// Call network settings (M6 D4 → PLAN-v5 §6.5): the relay's welcome frame
+/// delivers STUN/TURN automatically (TURN uses short-lived credentials minted
+/// by the relay) — no hand-typed TURN fields anymore. The JSON override stays
+/// as the power-user escape hatch.
 struct CallSettingsView: View {
     @EnvironmentObject private var store: ChatStore
-    @State private var turnURL = ""
-    @State private var turnUsername = ""
-    @State private var turnPassword = ""
+    @State private var iceOverride = ""
 
     var body: some View {
         List {
             Section {
-                LabeledRow(label: "STUN", value: stunSummary)
+                LabeledRow(label: "STUN/TURN", value: iceSummary)
             } header: {
-                Text("STUN (automatic)")
+                Text("Managed by your relay")
             } footer: {
-                Text("Derived from your relay host (port 3478) — the self-host stack ships a STUN/TURN server. Works with no configuration for direct and overlay networks.")
+                Text("Your relay advertises STUN/TURN for calls when it connects — including short-lived TURN credentials it mints just for you. Nothing to configure.")
             }
 
             Section {
-                TextField("turn:relay.example.com:3478", text: $turnURL)
-                    .keyboardType(.URL)
+                TextField(#"[\"stun:stun.example.com:3478\"]"#, text: $iceOverride, axis: .vertical)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .font(.system(size: 14, design: .monospaced))
-                TextField("Username", text: $turnUsername)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .font(.system(size: 14, design: .monospaced))
-                SecureField("Password", text: $turnPassword)
-                    .font(.system(size: 14, design: .monospaced))
-                Button("Save") {
-                    let url = turnURL.trimmingCharacters(in: .whitespaces)
-                    let user = turnUsername.trimmingCharacters(in: .whitespaces)
-                    store.setSetting("call.turnURL", url.isEmpty ? nil : url)
-                    store.setSetting("call.turnUsername", user.isEmpty ? nil : user)
-                    store.setSetting("call.turnCredential", turnPassword.isEmpty ? nil : turnPassword)
+                Button("Save override") {
+                    let trimmed = iceOverride.trimmingCharacters(in: .whitespaces)
+                    store.setSetting("call.iceServersJSON", trimmed.isEmpty ? nil : trimmed)
                 }
             } header: {
-                Text("TURN relay (optional)")
+                Text("Advanced: ICE server override")
             } footer: {
-                Text("Only needed when both sides are behind restrictive NATs and no direct path exists. Values come from your relay operator (see the self-host guide). Calls are end-to-end encrypted; a TURN relay only ever sees encrypted media.")
+                Text("Overrides the relay's ICE servers with your own list of stun:/turn: URLs. Leave empty to use the relay's.")
             }
         }
         .background(Palette.background)
@@ -351,17 +341,21 @@ struct CallSettingsView: View {
         .navigationTitle("Calls")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            turnURL = store.setting("call.turnURL") ?? ""
-            turnUsername = store.setting("call.turnUsername") ?? ""
-            turnPassword = store.setting("call.turnCredential") ?? ""
+            iceOverride = store.setting("call.iceServersJSON") ?? ""
+        }
+        .onDisappear {
+            let trimmed = iceOverride.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty, store.setting("call.iceServersJSON") != nil {
+                store.setSetting("call.iceServersJSON", nil)
+            }
         }
     }
 
-    private var stunSummary: String {
+    private var iceSummary: String {
         if let relayURL = store.setting("relay.url"), let url = URL(string: relayURL), let host = url.host {
-            return "stun:\(host):3478"
+            return "stun:\(host):3478 · turn (auto)"
         }
-        return "Direct connections only"
+        return "From relay on connect"
     }
 }
 

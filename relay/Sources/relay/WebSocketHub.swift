@@ -300,6 +300,41 @@ actor WebSocketHub {
         // Last connection wins for live delivery; earlier sockets stay open.
         byRoutingID[routingID] = socket.connectionID
         logger.debug("client authenticated", metadata: ["routingID": .string(routingID)])
+        // Welcome the v5 client: heartbeat cadence, server time (call
+        // staleness), features, and ICE servers with fresh TURN credentials —
+        // the one-URL contract (PLAN-v5 §3). Old clients tolerate the
+        // unknown frame and keep working.
+        if let data = try? RelayFrame.welcome(buildWelcome()).encoded() {
+            try? await socket.send(data)
+        }
+    }
+
+    /// The post-auth welcome (PLAN-v5 §4.3).
+    private func buildWelcome() -> RelayWelcome {
+        var features: [String] = ["pagination"]
+        var iceServers: [RelayICEServer]?
+        if config.pushGatewayURL?.isEmpty == false {
+            features.append("push")
+        }
+        if let host = config.publicHost {
+            var servers = [RelayICEServer(urls: ["stun:\(host):3478"])]
+            if let secret = config.turnSecret {
+                let minted = TURNCredentials.mint(secret: secret, ttl: TimeInterval(config.turnTTLSeconds))
+                servers.append(RelayICEServer(
+                    urls: ["turn:\(host):3478?transport=udp", "turn:\(host):3478?transport=tcp"],
+                    username: minted.username,
+                    credential: minted.credential
+                ))
+                features.append("turn")
+            }
+            iceServers = servers
+        }
+        return RelayWelcome(
+            heartbeatIntervalMs: config.heartbeatIntervalSeconds * 1000,
+            serverTimeMs: Int64(Date().timeIntervalSince1970 * 1000),
+            features: features,
+            iceServers: iceServers
+        )
     }
 
     // MARK: Authenticated protocol

@@ -81,8 +81,10 @@ services:
   # STUN/TURN for 1:1 calls (M6): ICE needs a reflector/relay when peers
   # cannot reach each other directly (either side behind a hard NAT). Media
   # flowing through TURN is still SRTP ciphertext — TURN never sees plaintext
-  # (M6 D3/D4). Static long-term credentials from .env (CALL_TURN_*); apps
-  # configure the same values under Settings -> Calls.
+  # (M6 D3/D4). Time-limited credentials via the TURN REST API: the relay
+  # mints short-lived username/password pairs in relayWelcome from
+  # TURN_SECRET, and coturn validates them with --use-auth-secret — no static
+  # app-visible password exists (PLAN-v5 §6.5).
   #
   # On a VPS with a directly-attached public IP, coturn autodetects it. On a
   # NATed host (Option B/C), override `command` to add:
@@ -96,9 +98,8 @@ services:
       # TURN allocation relay range (UDP). 40 ports is plenty for personal use.
       - "49160-49200:49160-49200/udp"
     environment:
-      CALL_TURN_USERNAME: ${CALL_TURN_USERNAME}
-      CALL_TURN_PASSWORD: ${CALL_TURN_PASSWORD}
       TURN_REALM: ${TURN_REALM}
+      TURN_SECRET: ${TURN_SECRET}
     # -n: no default config file; the flags below ARE the config.
     command: >
       -n
@@ -106,8 +107,8 @@ services:
       --listening-port=3478
       --min-port=49160
       --max-port=49200
-      --lt-cred-mech
-      --user=${CALL_TURN_USERNAME}:${CALL_TURN_PASSWORD}
+      --use-auth-secret
+      --static-auth-secret=${TURN_SECRET}
       --no-tls
       --no-dtls
       --fingerprint

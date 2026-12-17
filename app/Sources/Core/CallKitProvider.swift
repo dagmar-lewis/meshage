@@ -62,6 +62,18 @@ import WebRTC
         callController.requestTransaction(with: [CXEndCallAction(call: uuid)]) { _ in }
     }
 
+    /// Update an already-reported incoming call — the caller's name/video
+    /// once the sealed offer lands after a content-free VoIP push. Apple
+    /// endorses report-early/update-late for push-woken calls (PLAN-v5 §6.5).
+    func updateIncomingCall(uuidString: String, alias: String, video: Bool) {
+        guard let uuid = UUID(uuidString: uuidString) else { return }
+        let update = CXCallUpdate()
+        update.remoteHandle = CXHandle(type: .generic, value: alias)
+        update.hasVideo = video
+        update.localizedCallerName = alias
+        provider.reportCall(with: uuid, updated: update)
+    }
+
     /// Outgoing call reached the media-connected state — flip the system
     /// screen from "calling…" to connected (recents duration starts here).
     func markOutgoingConnected(uuidString: String) {
