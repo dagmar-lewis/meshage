@@ -24,6 +24,17 @@ struct GatewayConfig: Sendable {
     /// `GATEWAY_SHARED_SECRET` — when set, /register and /push require the
     /// matching `X-Shared-Secret` header.
     var sharedSecret: String?
+    /// `GATEWAY_PUSH_RATE_PER_MIN` — /push token-bucket capacity per calling
+    /// IP (burst = the whole minute's budget, refilled continuously).
+    var pushRateLimitPerMin: Int = 600
+    /// `GATEWAY_REGISTER_RATE_PER_MIN` — same for /register.
+    var registerRateLimitPerMin: Int = 120
+    /// `GATEWAY_PRUNE_INTERVAL_SECONDS` — how often the stale-token sweep
+    /// runs; 0 disables it (tests).
+    var pruneIntervalSeconds: Int = 86_400
+    /// `GATEWAY_TOKEN_TTL_DAYS` — registrations not re-registered for this
+    /// many days are swept from the token registry.
+    var tokenTTLDays: Int = 60
 
     /// APNs credentials are complete when key path, key id and team id are
     /// all set (non-empty). Otherwise the gateway runs with a logging-only
@@ -53,6 +64,10 @@ struct GatewayConfig: Sendable {
         c.apnsTopic = env["APNS_TOPIC"].nonEmpty ?? c.apnsTopic
         c.apnsEnvironment = env["APNS_ENVIRONMENT"].nonEmpty ?? c.apnsEnvironment
         c.sharedSecret = env["GATEWAY_SHARED_SECRET"].nonEmpty
+        c.pushRateLimitPerMin = max(1, env.int("GATEWAY_PUSH_RATE_PER_MIN") ?? c.pushRateLimitPerMin)
+        c.registerRateLimitPerMin = max(1, env.int("GATEWAY_REGISTER_RATE_PER_MIN") ?? c.registerRateLimitPerMin)
+        c.pruneIntervalSeconds = max(0, env.int("GATEWAY_PRUNE_INTERVAL_SECONDS") ?? c.pruneIntervalSeconds)
+        c.tokenTTLDays = max(1, env.int("GATEWAY_TOKEN_TTL_DAYS") ?? c.tokenTTLDays)
         return c
     }
 }

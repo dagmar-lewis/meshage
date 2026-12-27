@@ -1,6 +1,7 @@
 import AVFoundation
 import CallKit
 import Foundation
+import OSLog
 import WebRTC
 
 /// CallKit glue (M6 D5): the system owns incoming/outgoing call UI, audio
@@ -39,7 +40,7 @@ import WebRTC
         start.isVideo = video
         callController.requestTransaction(with: [start]) { error in
             if let error {
-                print("meshage-callkit: start transaction failed: \(error)")
+                Logger(subsystem: "app.meshage", category: "call").error("CallKit start transaction failed: \(String(describing: error), privacy: .public)")
             }
         }
     }
@@ -52,7 +53,7 @@ import WebRTC
         update.localizedCallerName = alias
         provider.reportNewIncomingCall(with: uuid, update: update) { error in
             if let error {
-                print("meshage-callkit: incoming report failed: \(error)")
+                Logger(subsystem: "app.meshage", category: "call").error("CallKit incoming report failed: \(String(describing: error), privacy: .public)")
             }
         }
     }
@@ -112,7 +113,7 @@ import WebRTC
     }
 
     func provider(_ provider: CXProvider, timedOutPerforming action: CXAction) {
-        print("meshage-callkit: action timed out: \(type(of: action))")
+        Logger(subsystem: "app.meshage", category: "call").error("CallKit action timed out: \(String(describing: type(of: action)), privacy: .public)")
     }
 
     func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
@@ -138,7 +139,7 @@ import WebRTC
                 try audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
             }
         } catch {
-            print("meshage-callkit: audio session category failed: \(error)")
+            Logger(subsystem: "app.meshage", category: "call").error("CallKit audio session category failed: \(String(describing: error), privacy: .public)")
         }
     }
 }

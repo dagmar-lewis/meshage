@@ -1,6 +1,7 @@
 import MeshCore
 import CryptoKit
 import Foundation
+import OSLog
 import Security
 
 /// Owns the device identity (PLAN §2): one P-256 signing key + one agreement key.
@@ -18,13 +19,20 @@ import Security
 final class IdentityManager: ObservableObject {
     static let shared = IdentityManager()
 
-    private(set) var keystore: SecKeyKeystore
+    /// The concrete SecKey-backed keystore (the TLS cert needs its `SecKey`).
+    private(set) var secKeyKeystore: SecKeyKeystore
+    /// The protocol's view of the same keystore (exact type match for
+    /// `IdentityProviding`; a concrete-typed property cannot witness it).
+    var keystore: any IdentityKeystore { secKeyKeystore }
     private(set) var agreementSource: AgreementKeySource
     private(set) var usesSecureEnclave: Bool
     private(set) var tlsIdentity: SecIdentity?
 
-    let bundle: IdentityPublicBundle
-    let fingerprint: Data
+    /// Derived from the live keystore, not stored: `createIdentity` replaces
+    /// the keys at onboarding, and the pre-onboarding placeholder's bundle must
+    /// not outlive them (cards and envelope `sender` fields read this).
+    var bundle: IdentityPublicBundle { keystore.publicBundle }
+    var fingerprint: Data { bundle.fingerprint ?? Data() }
     var displayFingerprint: String { bundle.displayFingerprint }
     var routingID: String { Fingerprint.routingID(for: bundle) }
 
@@ -32,17 +40,62 @@ final class IdentityManager: ObservableObject {
         didSet { UserDefaults.standard.set(alias, forKey: "identity.alias") }
     }
 
+    /// Short profile bio shown on the contact card / shared via profile
+    /// updates (≤140 chars). Local until published; never secret.
+    @Published var bio: String {
+        didSet { UserDefaults.standard.set(bio, forKey: "identity.bio") }
+    }
+
     private init() {
         let material = Self.loadOrCreate()
-        keystore = material.keystore
+        secKeyKeystore = material.keystore
         agreementSource = material.agreementSource
         usesSecureEnclave = material.usesSecureEnclave
-        bundle = material.bundle
-        fingerprint = bundle.fingerprint ?? Data()
         alias = UserDefaults.standard.string(forKey: "identity.alias") ?? ""
+        bio = UserDefaults.standard.string(forKey: "identity.bio") ?? ""
+        Self.publishPreviewKey(secureEnclave: material.usesSecureEnclave, persist: material.agreementPersist)
     }
 
     var isOnboarded: Bool { !alias.isEmpty }
+
+    /// Set by the composition root: called with the successor's bundle right
+    /// before a NEW identity replaces the current one, so contacts can be
+    /// told who moved (identity handoff, PLAN §2). On first onboarding there
+    /// is no predecessor and the hook is not called.
+    @MainActor var willSwitchIdentity: ((IdentityPublicBundle) -> Void)?
+
+    /// Generate everything a new identity needs WITHOUT installing it: the
+    /// handoff flow announces this bundle from the old identity first.
+    func prepareIdentity() async throws -> (material: GeneratedMaterial, bundle: IdentityPublicBundle) {
+        let material = try await Task.detached(priority: .userInitiated) {
+            try Self.generateKeyMaterial()
+        }.value
+        let bundle = try KeyMaterial.publicBundle(
+            signingKey: material.signingKey,
+            agreementKey: material.agreement.publicKey
+        )
+        return (material, bundle)
+    }
+
+    /// Install a prepared identity (after the handoff was announced).
+    func installIdentity(_ material: GeneratedMaterial, alias: String) {
+        secKeyKeystore = SecKeyKeystore(
+            signingKey: material.signingKey,
+            publicBundle: try! KeyMaterial.publicBundle(
+                signingKey: material.signingKey,
+                agreementKey: material.agreement.publicKey
+            ),
+            agreementSource: material.agreement.source
+        )
+        agreementSource = material.agreement.source
+        usesSecureEnclave = material.usesSecureEnclave
+        self.alias = alias
+        tlsIdentity = nil // the old cert was built over the old key
+        Self.publishPreviewKey(secureEnclave: material.usesSecureEnclave, persist: material.agreement.persist)
+        try? Keychain.save(account: "agreement.key", data: material.agreement.persist)
+        UserDefaults.standard.set(material.usesSecureEnclave, forKey: "identity.usesSE")
+        Task { [weak self] in _ = await self?.ensureTLSIdentity() }
+    }
 
     /// Enclave keys on device. The simulator *emulates* the Secure Enclave
     /// (`setoken`), but those keys are non-exportable, which breaks the TLS
@@ -57,7 +110,7 @@ final class IdentityManager: ObservableObject {
     }
 
     /// Key-generation material produced off the main actor (see createIdentity).
-    private struct GeneratedMaterial {
+    struct GeneratedMaterial {
         let signingKey: SecKey
         let agreement: KeyMaterial.GeneratedAgreement
         let usesSecureEnclave: Bool
@@ -88,33 +141,21 @@ final class IdentityManager: ObservableObject {
     /// synchronously blocking the UI here froze onboarding for seconds on
     /// device (the "Create identity" spinner hung mid-animation).
     func createIdentity(alias: String) async throws {
-        print("meshage-identity: creating identity")
-        let material = try await Task.detached(priority: .userInitiated) {
-            try Self.generateKeyMaterial()
-        }.value
-
-        keystore = SecKeyKeystore(
-            signingKey: material.signingKey,
-            publicBundle: try KeyMaterial.publicBundle(
-                signingKey: material.signingKey,
-                agreementKey: material.agreement.publicKey
-            )
-        )
-        agreementSource = material.agreement.source
-        usesSecureEnclave = material.usesSecureEnclave
-        self.alias = alias
-
-        try? Keychain.save(account: "agreement.key", data: material.agreement.persist)
-        UserDefaults.standard.set(material.usesSecureEnclave, forKey: "identity.usesSE")
-        print("meshage-identity: identity created for \(alias)")
-
-        Task { [weak self] in _ = await self?.ensureTLSIdentity() }
+        Logger(subsystem: "app.meshage", category: "identity").info("creating identity")
+        let prepared = try await prepareIdentity()
+        // Replacing an existing identity (not first onboarding): contacts are
+        // told who the successor is, from the old identity, before the switch.
+        if isOnboarded {
+            willSwitchIdentity?(prepared.bundle)
+        }
+        installIdentity(prepared.material, alias: alias)
+        Logger(subsystem: "app.meshage", category: "identity").info("identity created")
     }
 
     /// TLS identity (cert + key link) for the direct listener. Built once.
     func ensureTLSIdentity() async -> SecIdentity? {
         if let tlsIdentity { return tlsIdentity }
-        let key = keystore.signingKey
+        let key = secKeyKeystore.signingKey
         do {
             let fingerprintPrefix = displayFingerprint.replacingOccurrences(of: " ", with: "")
             let certDER = try CertificateBuilder.selfSignedCert(
@@ -130,24 +171,27 @@ final class IdentityManager: ObservableObject {
         } catch {
             // A nil identity means the direct listener starts without TLS
             // credentials (every handshake fails) — never keep that silent.
-            print("meshage-cert: TLS identity unavailable (\(error)) — direct listener will have no certificate")
+            Logger(subsystem: "app.meshage", category: "identity")
+                .error("TLS identity unavailable (\(String(describing: error), privacy: .public)) — direct listener will have no certificate")
             return nil
         }
     }
 
     /// Sign an envelope in place.
     func sign(_ envelope: inout Envelope) throws {
-        try envelope.sign(with: keystore)
+        try envelope.sign(with: secKeyKeystore)
     }
 
     /// Contact card from current identity + settings.
     func contactCard(endpoints: [Endpoint], relayURL: String?, tailscaleInvite: String?) -> ContactCard {
-        ContactCard(
+        let trimmedBio = bio.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ContactCard(
             pub: bundle.base64,
             alias: alias.isEmpty ? "Anonymous" : alias,
             relay: relayURL,
             endpoints: endpoints,
-            tailscaleInvite: tailscaleInvite
+            tailscaleInvite: tailscaleInvite,
+            bio: trimmedBio.isEmpty ? nil : String(trimmedBio.prefix(140))
         )
     }
 
@@ -159,14 +203,21 @@ final class IdentityManager: ObservableObject {
 
     // MARK: Load / restore
 
-    private static func loadOrCreate() -> (keystore: SecKeyKeystore, agreementSource: AgreementKeySource, usesSecureEnclave: Bool, bundle: IdentityPublicBundle) {
+    /// Hand the agreement key's persisted form to the shared preview store so
+    /// the Notification Service Extension can open sealed previews
+    /// (`PreviewKeyStore` has the sharing channels and their limits).
+    private static func publishPreviewKey(secureEnclave: Bool, persist: Data) {
+        PreviewKeyStore.save(PreviewKeyMaterial(secureEnclave: secureEnclave, data: persist))
+    }
+
+    private static func loadOrCreate() -> (keystore: SecKeyKeystore, agreementSource: AgreementKeySource, usesSecureEnclave: Bool, bundle: IdentityPublicBundle, agreementPersist: Data) {
         let wantsSE = UserDefaults.standard.object(forKey: "identity.usesSE") as? Bool ?? Self.secureEnclaveSupported
 
         if let signingKey = KeyMaterial.loadSigningKey(),
            let agData = Keychain.load(account: "agreement.key"),
            let ag = try? KeyMaterial.restoreAgreementKey(secureEnclave: wantsSE, data: agData),
            let bundle = try? KeyMaterial.publicBundle(signingKey: signingKey, agreementKey: ag.publicKey) {
-            return (SecKeyKeystore(signingKey: signingKey, publicBundle: bundle), ag.source, wantsSE, bundle)
+            return (SecKeyKeystore(signingKey: signingKey, publicBundle: bundle, agreementSource: ag.source), ag.source, wantsSE, bundle, agData)
         }
 
         // Fresh identity (pre-onboarding placeholder; createIdentity regenerates).
@@ -182,7 +233,7 @@ final class IdentityManager: ObservableObject {
             try? Keychain.save(account: "agreement.key", data: ag.persist)
             UserDefaults.standard.set(actualSE, forKey: "identity.usesSE")
             let bundle = try KeyMaterial.publicBundle(signingKey: signingKey, agreementKey: ag.publicKey)
-            return (SecKeyKeystore(signingKey: signingKey, publicBundle: bundle), ag.source, actualSE, bundle)
+            return (SecKeyKeystore(signingKey: signingKey, publicBundle: bundle, agreementSource: ag.source), ag.source, actualSE, bundle, ag.persist)
         } catch {
             fatalError("Could not create identity keys: \(error)")
         }

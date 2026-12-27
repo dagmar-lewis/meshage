@@ -1,0 +1,68 @@
+# Prometheus alert rules for a meshage relay. Scrape /metrics with
+# X-Admin-Token set to RELAY_ADMIN_TOKEN or RELAY_ADMIN_READ_TOKEN
+# (or RELAY_METRICS_PUBLIC=1 on a trusted network).
+groups:
+  - name: meshage-relay
+    rules:
+      - alert: MeshageRelayDown
+        expr: meshage_relay_up == 0 or up{job="meshage-relay"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "meshage relay is down"
+          description: "No healthy meshage relay target has been scrapeable for 1 minute."
+
+      - alert: MeshageRelayNotReady
+        expr: probe_success{job="meshage-relay-ready"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "meshage relay /ready is failing"
+          description: "Readiness is failing (DB write failed, disk watermark, or maintenance drain)."
+
+      - alert: MeshageRelayFreeSpaceLow
+        expr: meshage_relay_free_bytes < 2147483648
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "meshage relay data volume has under 2 GiB free"
+          description: "Uploads/inbox enqueue are refused below RELAY_MIN_FREE_BYTES (default 1 GiB)."
+
+      - alert: MeshageRelayInboxDepthHigh
+        expr: meshage_relay_inbox_depth > 10000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "meshage relay inbox queue is growing"
+          description: "More than 10k unacked envelopes are queued; check clients/push delivery and inbox caps."
+
+      - alert: MeshageRelayRouteLatencyHigh
+        expr: histogram_quantile(0.95, sum(rate(meshage_relay_route_latency_seconds_bucket[5m])) by (le)) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "meshage relay p95 route latency is above 500 ms"
+          description: "The relay may be approaching adaptive load shedding (RELAY_SHED_THRESHOLD_MS)."
+
+      - alert: MeshageRelayRejectionsHigh
+        expr: sum(rate(meshage_relay_rejections_total[5m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "meshage relay rejection rate is elevated"
+          description: "More than ~10 rejected frames/requests per second; check the reason breakdown dashboard."
+
+      - alert: MeshageRelayPushFailures
+        expr: increase(meshage_relay_events_total{event="push_hook_failures"}[10m]) > 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "push gateway hook failures are rising"
+          description: "Messages are still stored, but offline devices may not wake until they reconnect."

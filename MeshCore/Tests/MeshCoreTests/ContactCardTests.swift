@@ -73,6 +73,60 @@ struct ContactCardTests {
         #expect(throws: Error.self) { _ = try CardCodec.parse(noAlias) }
     }
 
+    @Test func bioRoundTripsOnCardAndIsValidated() throws {
+        let alice = TestFactory.keystore()
+        let card = ContactCard(pub: alice.publicBundle.base64, alias: "Alice", bio: "Tea and maps")
+        guard case let .card(parsed) = try CardCodec.parse(try CardCodec.qrPayload(for: card)) else {
+            Issue.record("expected .card")
+            return
+        }
+        #expect(parsed.bio == "Tea and maps")
+        #expect(parsed == card)
+        let tooLong = ContactCard(
+            pub: alice.publicBundle.base64,
+            alias: "Alice",
+            bio: String(repeating: "x", count: 141)
+        )
+        #expect(throws: Error.self) { try tooLong.validate() }
+    }
+
+    @Test func newCardsAdvertiseCapabilities() throws {
+        let alice = TestFactory.keystore()
+        let card = ContactCard(pub: alice.publicBundle.base64, alias: "Alice")
+        #expect(card.caps == Capability.current)
+        #expect(card.supports(Capability.aadBody))
+        #expect(card.supports(Capability.rich))
+
+        guard case let .card(parsed) = try CardCodec.parse(try CardCodec.qrPayload(for: card)) else {
+            Issue.record("expected .card")
+            return
+        }
+        #expect(parsed.caps == Capability.current)
+    }
+
+    @Test func legacyCardWithoutCapsMeansV1Only() throws {
+        let alice = TestFactory.keystore()
+        let legacy = """
+        {"v":2,"pub":"\(alice.publicBundle.base64)","alias":"Old","endpoints":[]}
+        """
+        guard case let .card(parsed) = try CardCodec.parse(legacy) else {
+            Issue.record("expected .card")
+            return
+        }
+        #expect(parsed.caps == nil)
+        #expect(!parsed.supports(Capability.aadBody))
+    }
+
+    @Test func peerCapabilitiesPersistAsJSON() {
+        var caps = PeerCapabilities([Capability.rich, Capability.aadBody])
+        caps.insert(Capability.rich) // dedupe
+        #expect(caps == PeerCapabilities([Capability.aadBody, Capability.rich]))
+        let restored = PeerCapabilities(json: caps.json)
+        #expect(restored == caps)
+        #expect(PeerCapabilities(json: "not json") == .none)
+        #expect(!PeerCapabilities.none.supports(Capability.rich))
+    }
+
     @Test func fetchViaShortLink() async throws {
         let card = ContactCard(pub: TestFactory.keystore().publicBundle.base64, alias: "Carla")
         let encoder = JSONEncoder()

@@ -70,4 +70,29 @@ import Testing
         try await store.removeAll(routingID: routingID)
         #expect(await store.tokens(for: routingID).isEmpty)
     }
+
+    @Test func pruneStaleRemovesOnlyOldIdentities() async throws {
+        let store = makeStore()
+        let fresh = String(repeating: "a", count: 64)
+        let stale = String(repeating: "b", count: 64)
+        let now = Date()
+        try await store.upsert(routingID: fresh, token: "t1", at: now)
+        try await store.upsert(routingID: stale, token: "t2", at: now.addingTimeInterval(-61 * 86_400))
+
+        let pruned = try await store.pruneStale(olderThan: now.addingTimeInterval(-60 * 86_400))
+        #expect(pruned == 1)
+        #expect(await store.tokens(for: stale).isEmpty)
+        #expect(await store.tokens(for: fresh) == ["t1"])
+    }
+
+    @Test func reRegisterRefreshesLastSeenSoSweepKeepsIdentity() async throws {
+        let store = makeStore()
+        let routingID = String(repeating: "c", count: 64)
+        let now = Date()
+        // Registered long ago, but refreshed just before the sweep.
+        try await store.upsert(routingID: routingID, token: "t1", at: now.addingTimeInterval(-59 * 86_400))
+        try await store.upsert(routingID: routingID, token: "t1", at: now)
+        try await store.pruneStale(olderThan: now.addingTimeInterval(-60 * 86_400))
+        #expect(await store.tokens(for: routingID) == ["t1"])
+    }
 }

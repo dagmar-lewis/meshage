@@ -1,6 +1,7 @@
 import CryptoKit
 import CommonCrypto
 import Foundation
+import OSLog
 import Security
 
 /// Minimal in-memory PKCS#12 builder — the only reliable way to obtain a
@@ -111,7 +112,8 @@ enum PKCS12Builder {
         var error: Unmanaged<CFError>?
         let raw = SecKeyCopyExternalRepresentation(key, &error) as Data?
         guard let raw, raw.count == 97 || raw.count == 32 else {
-            print("meshage-cert: private key export gave \(raw.map { $0.count } ?? -1) bytes: \(error.map { String(describing: $0.takeRetainedValue()) } ?? "no error")")
+            Logger(subsystem: "app.meshage", category: "identity")
+                .debug("private key export gave \(raw?.count ?? -1) bytes")
             throw P12Error.keyExportFailed
         }
         let scalar: Data

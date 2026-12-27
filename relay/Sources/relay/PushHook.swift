@@ -3,49 +3,23 @@ import Foundation
 import Logging
 import MeshCore
 import NIOCore
+import RelayCore
 
-/// Which wake-up the gateway should send (M6): a new-message alert or a
-/// PushKit VoIP push for an incoming call. Wire strings match the gateway's
-/// `/push` body contract.
-enum PushNotifyKind: String, Sendable {
-    case alert
-    case voip
-}
-
-/// Notifies the push gateway (PLAN §8) that an offline identity has queued
-/// mail (or is being called, M6), and forwards app-registered push tokens to
-/// the gateway's `/register` (PLAN-v5 §5.5 — the binding is authenticated on
-/// the relay socket, so a client can only register tokens for itself).
-protocol PushNotifying: Sendable {
-    /// Fire-and-forget: implementations must never throw into the routing
-    /// path and should return immediately (do the network work in a Task).
-    func notifyOffline(routingID: String, kind: PushNotifyKind) async
-    /// Bind a push token (kind "alert" or "voip") to an authenticated identity.
-    func registerToken(routingID: String, token: RelayPushToken) async
-}
-
-extension PushNotifying {
-    /// Queued user mail — the default hook (PLAN §8).
-    func notifyOffline(routingID: String) async {
-        await notifyOffline(routingID: routingID, kind: .alert)
-    }
-}
-
-/// No-op hook used when `RELAY_PUSH_GATEWAY_URL` is unset.
-struct NoopPushNotifier: PushNotifying {
-    func notifyOffline(routingID: String, kind: PushNotifyKind) async {}
-    func registerToken(routingID: String, token: RelayPushToken) async {}
-}
-
-/// POSTs `{"routingID": ..., "relayURL": ..., "kind": ...}` to
-/// `<gateway>/push`, and token registrations to `<gateway>/register`, with
-/// `X-Shared-Secret` headers (PLAN §8 / PLAN-v5 §5.5). Failures are logged,
-/// never surfaced to the sender — the envelope is already queued and safe.
+/// POSTs `{"routingID": ..., "relayURL": ..., "kind": ..., "preview": …,
+/// "conv": …}` to `<gateway>/push`, and token registrations to
+/// `<gateway>/register`, with `X-Shared-Secret` headers (PLAN §8 / PLAN-v5
+/// §5.5). Failures are logged, never surfaced to the sender — the envelope is
+/// already queued and safe.
 struct RelayPushHook: PushNotifying {
     struct PushBody: Codable, Sendable {
         let routingID: String
         let relayURL: String
         let kind: String
+        /// The sender's sealed notification preview (`Envelope.push`), opaque
+        /// here and to the gateway — only the recipient's device opens it.
+        let preview: String?
+        /// Conversation id, so a notification tap can open the thread.
+        let conv: String?
     }
 
     struct RegisterBody: Codable, Sendable {
@@ -65,9 +39,15 @@ struct RelayPushHook: PushNotifying {
     let relayURL: String
     let client: HTTPClient
     let logger: Logger
+    let metrics: RelayMetrics?
 
     /// Build from config: a Noop hook when the gateway URL is unset.
-    static func make(config: RelayConfig, client: HTTPClient = .shared, logger: Logger) -> PushNotifying {
+    static func make(
+        config: RelayConfig,
+        client: HTTPClient = .shared,
+        logger: Logger,
+        metrics: RelayMetrics? = nil
+    ) -> PushNotifying {
         guard let gateway = config.pushGatewayURL.nonEmpty else {
             return NoopPushNotifier()
         }
@@ -79,23 +59,24 @@ struct RelayPushHook: PushNotifying {
             registerSecret: config.pushRegisterSecret,
             relayURL: config.effectivePublicURL,
             client: client,
-            logger: logger
+            logger: logger,
+            metrics: metrics
         )
     }
 
-    func notifyOffline(routingID: String, kind: PushNotifyKind) async {
-        Task { await post(routingID: routingID, kind: kind) }
+    func notifyOffline(routingID: String, kind: PushNotifyKind, context: PushContext) async {
+        Task { await post(routingID: routingID, kind: kind, context: context) }
     }
 
     func registerToken(routingID: String, token: RelayPushToken) async {
         Task { await postRegister(routingID: routingID, token: token) }
     }
 
-    private func post(routingID: String, kind: PushNotifyKind) async {
+    private func post(routingID: String, kind: PushNotifyKind, context: PushContext) async {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard let payload = try? encoder.encode(
-            PushBody(routingID: routingID, relayURL: relayURL, kind: kind.rawValue)
+            PushBody(routingID: routingID, relayURL: relayURL, kind: kind.rawValue, preview: context.preview, conv: context.conv)
         ) else {
             return
         }
@@ -106,18 +87,26 @@ struct RelayPushHook: PushNotifying {
             request.headers.add(name: "X-Shared-Secret", value: sharedSecret)
         }
         request.body = .bytes(ByteBuffer(bytes: [UInt8](payload)))
+        metrics?.increment(.pushHookRequests)
+        let clock = ContinuousClock()
+        let started = clock.now
         do {
             let response = try await client.execute(request, timeout: .seconds(10))
+            let elapsed = clock.now - started
+            let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+            metrics?.observe(.pushHookLatency, seconds: seconds)
             if !(200..<300).contains(response.status.code) {
+                metrics?.increment(.pushHookFailures)
                 logger.warning(
                     "push gateway rejected hook",
-                    metadata: ["status": "\(response.status.code)", "routingID": .string(routingID)]
+                    metadata: ["status": "\(response.status.code)", "routingID": .string(RoutingID.logPrefix(routingID))]
                 )
             }
         } catch {
+            metrics?.increment(.pushHookFailures)
             logger.warning(
                 "push gateway hook failed",
-                metadata: ["error": "\(error)", "routingID": .string(routingID)]
+                metadata: ["error": "\(error)", "routingID": .string(RoutingID.logPrefix(routingID))]
             )
         }
     }
@@ -137,9 +126,11 @@ struct RelayPushHook: PushNotifying {
             request.headers.add(name: "X-Shared-Secret", value: registerSecret)
         }
         request.body = .bytes(ByteBuffer(bytes: [UInt8](payload)))
+        metrics?.increment(.pushHookRequests)
         do {
             let response = try await client.execute(request, timeout: .seconds(10))
             if !(200..<300).contains(response.status.code) {
+                metrics?.increment(.pushHookFailures)
                 logger.warning(
                     "push gateway rejected token registration",
                     metadata: ["status": "\(response.status.code)", "kind": .string(token.kind)]
@@ -148,6 +139,7 @@ struct RelayPushHook: PushNotifying {
                 logger.debug("push token registered", metadata: ["kind": .string(token.kind)])
             }
         } catch {
+            metrics?.increment(.pushHookFailures)
             logger.warning(
                 "push token registration failed",
                 metadata: ["error": "\(error)", "kind": .string(token.kind)]

@@ -22,11 +22,13 @@ services:
     image: meshage-relay:local
     restart: unless-stopped
     ports:
-      # Host port 8080 is exposed for debugging only. Normal traffic enters
-      # through caddy (80/443). On a public VPS, firewall this port or bind it
-      # to loopback ("127.0.0.1:8080:8080") once everything works.
-      # If you change RELAY_PORT in .env, change this mapping to match.
-      - "8080:8080"
+      # 8080 is the relay's PLAIN (non-TLS) port, for local debugging only —
+      # Caddy is the public entry point (80/443, TLS termination). Bound to
+      # host loopback by default so it is never reachable from outside the
+      # machine; the Caddyfile proxies to relay:8080 over the compose network,
+      # so nothing else needs this port. If you change RELAY_PORT in .env,
+      # change the mapping to match.
+      - "127.0.0.1:8080:8080"
     env_file: .env
     environment:
       # The relay reaches the push gateway over the compose network. This
@@ -35,11 +37,38 @@ services:
       # Token registrations forwarded from the app must satisfy the gateway's
       # shared secret — same value as the gateway's GATEWAY_SHARED_SECRET.
       RELAY_PUSH_REGISTER_SECRET: ${GATEWAY_SHARED_SECRET:-}
+      # TURN credential minting: the relay derives time-limited TURN REST
+      # credentials for the relayWelcome frame from this secret, and coturn
+      # (below) validates them with --use-auth-secret. Same value as the
+      # coturn service's TURN_SECRET — change only TURN_SECRET in .env.
+      RELAY_TURN_SECRET: ${TURN_SECRET:-}
     volumes:
-      # Inboxes + attachment blob store (TTL-cleared by the relay).
+      # SQLite database (relay.db, WAL), blob store (blobs/) and the relay's
+      # signing identity (relay-identity.json) — all TTL-cleared/maintained
+      # by the relay. Back up: see deploy/README.md.
       - relay-data:/data
     depends_on:
-      - push-gateway
+      # The gateway image ships no HTTP client (swift slim has no curl/wget),
+      # so it cannot expose a healthcheck — best we can express is "started".
+      push-gateway:
+        condition: service_started
+    healthcheck:
+      # Built into the entry point: GETs http://127.0.0.1:$RELAY_PORT/ready
+      # (DB write + free-space watermark) and exits non-zero when not ready,
+      # so Docker restarts a wedged relay. RELAY_PORT is read from the
+      # container environment (env_file: .env).
+      test: ["CMD", "relay", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    mem_limit: 1g
+    cpus: 1.0
+    logging: &default-logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
   push-gateway:
     build:
@@ -63,6 +92,15 @@ services:
       # If you run without push, comment out this mount, the APNS_* block in
       # .env, and delete the gateway service's key path override above.
       - ./apns/AuthKey.p8:/apns/AuthKey.p8:ro
+    # No healthcheck: the runtime image (swift:6.4-noble-slim + ca-certificates)
+    # contains neither curl nor wget, and we do not edit the Dockerfile just to
+    # add a client. /health exists ({"ok":true,"version":1}) — probe it from
+    # the caddy container if needed (busybox wget):
+    #   docker compose -f deploy/docker-compose.yml exec caddy \
+    #     wget -qO- http://push-gateway:8081/health
+    mem_limit: 256m
+    cpus: 0.5
+    logging: *default-logging
 
   caddy:
     image: caddy:2
@@ -76,7 +114,20 @@ services:
       - caddy_data:/data   # Let's Encrypt certificates + ACME account keys
       - caddy_config:/config
     depends_on:
-      - relay
+      relay:
+        condition: service_healthy
+    healthcheck:
+      # Validates the mounted Caddyfile (config correctness; it does not probe
+      # the upstream). Run manually for a live end-to-end check:
+      #   curl https://your.domain/health
+      test: ["CMD-SHELL", "caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile || exit 1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    mem_limit: 128m
+    cpus: 0.5
+    logging: *default-logging
 
   # STUN/TURN for 1:1 calls (M6): ICE needs a reflector/relay when peers
   # cannot reach each other directly (either side behind a hard NAT). Media
@@ -90,7 +141,10 @@ services:
   # NATed host (Option B/C), override `command` to add:
   #   --external-ip=<public-ip>/<private-ip>
   coturn:
-    image: coturn/coturn:latest
+    # Pinned version tag (the alpine default build, multi-arch, same index as
+    # `latest` at the time of writing). Bump deliberately after checking the
+    # release notes: https://github.com/coturn/coturn/releases
+    image: coturn/coturn:4.19.2-r0
     restart: unless-stopped
     ports:
       - "3478:3478"
@@ -112,6 +166,9 @@ services:
       --no-tls
       --no-dtls
       --fingerprint
+    mem_limit: 128m
+    cpus: 0.5
+    logging: *default-logging
 
 volumes:
   relay-data:

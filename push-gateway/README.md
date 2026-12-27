@@ -1,28 +1,74 @@
-# meshage push gateway (PLAN §8)
+# meshage push gateway (PLAN §8 / PLAN-v5 §5.5)
 
-Vapor 4 gateway that turns relay "new message" hooks into content-free APNs
-pushes. This is the one accepted centralization in the design: iOS shows no
-notifications for a killed app without APNs. The push itself carries NO
-message content — the app wakes, background-pulls from its relay, and
-decrypts locally.
+Vapor 4 gateway that turns relay "new message" hooks into APNs pushes. This is
+the one accepted centralization in the design: iOS shows no notifications for
+a killed app without APNs. The push itself carries NO message content — at
+most the sender's *sealed* notification preview (decision D2), which only the
+recipient's Notification Service Extension can decrypt. The app wakes,
+background-pulls from its relay, and decrypts locally.
 
 ## API
 
 | Route | Auth | Purpose |
 |---|---|---|
 | `GET /health` | — | `{"ok":true,"version":1}` |
-| `POST /register` | `X-Shared-Secret` when configured | Body `{"routingID": "<64-char hex>", "token": "<APNs device token hex>"}` — upserts the mapping, returns `{"ok":true}` |
-| `POST /push` | `X-Shared-Secret` when configured | Body `{"routingID": "...", "relayURL": "..."}` (from the relay) — sends the payload below to every registered token, returns `{"sent": n}`; tokens APNs rejects as unregistered are pruned |
+| `POST /register` | `X-Shared-Secret` when configured | Body `{"routingID": "<64-char hex>", "token": "<APNs device token hex>", "kind": "alert"\|"voip"}` (`kind` optional, default `alert`) — upserts the mapping, returns `{"ok":true}` |
+| `POST /push` | `X-Shared-Secret` when configured | Body `{"routingID": "...", "relayURL": "...", "kind": "alert"\|"voip", "preview": "...?", "conv": "...?"}` (from the relay; `kind` optional default `alert`, `preview`/`conv` optional) — sends the payload below to every registered token, returns `{"sent": n}`. Tokens APNs rejects as dead (`410 Unregistered` / `400 BadDeviceToken`) are pruned; other rejections are logged and the token kept. |
 
-The push payload is always exactly:
+The header value is compared in constant time. When `GATEWAY_SHARED_SECRET`
+is unset the endpoints are open (the default compose keeps the gateway on an
+internal network); the gateway logs one clear warning about this at startup.
+
+### Payloads
+
+Alert, no `preview` — the content-free knock, unchanged from PLAN §8:
 
 ```json
 {"aps": {"alert": {"title": "New message", "body": "Open to fetch"},
          "sound": "default", "content-available": 1}}
 ```
 
-No custom data fields — the push is a knock, not a message (PLAN §8:
-"the push itself carries no message content").
+Alert, with `preview` (decision D2): `mutable-content: 1` runs the
+Notification Service Extension, which decrypts the opaque `preview` (HPKE to
+the recipient's static key) and rewrites the alert; the fixed copy below is
+the fallback shown when decryption fails:
+
+```json
+{"preview": "<opaque base64, sealed by the sender>",
+ "conv": "<conversation id, omitted when absent>",
+ "aps": {"alert": {"title": "Meshage", "body": "New message"},
+         "sound": "default", "content-available": 1, "mutable-content": 1}}
+```
+
+Previews longer than 3000 bytes are dropped with a warning (payload stays
+well under the 4 KB alert limit); the alert degrades to the content-free
+shape. `conv` longer than 256 bytes is dropped too.
+
+VoIP (kind `voip`) — sound only; `preview` is ignored:
+
+```json
+{"conv": "<conversation id, omitted when absent>",
+ "aps": {"sound": "default"}}
+```
+
+APNs headers: alert pushes set `apns-collapse-id` = routingID (a burst of
+hooks coalesces into one notification per device) and
+`apns-expiration: 0` (fire once — a stale knock is useless, the app pulls on
+foreground anyway). VoIP pushes set `apns-expiration: 0` (never deliver a
+stale ring) and no collapse id (rings must not merge). Both stay under their
+payload limits (4,096 alert / 5,120 VoIP).
+
+## Rate limits
+
+Per-calling-IP token buckets, best-effort (reset on restart): `/push` 600
+requests/min, `/register` 120 requests/min. Exceeding the budget answers
+`429`; capacity and refill are configurable via env (below).
+
+## Stale tokens
+
+A background sweep (default daily) removes registrations not re-registered
+for 60 days, so `tokens.json` does not fill with tokens APNs will only
+reject. State stays in the atomic `tokens.json` write and survives restarts.
 
 ## Environment variables
 
@@ -36,6 +82,13 @@ No custom data fields — the push is a knock, not a message (PLAN §8:
 | `APNS_TOPIC` | `app.meshage` | App bundle id the pushes are sent to |
 | `APNS_ENVIRONMENT` | `sandbox` | `sandbox` (api.development.push.apple.com) or `production` |
 | `GATEWAY_SHARED_SECRET` | unset | When set, /register and /push require the matching `X-Shared-Secret` header |
+| `GATEWAY_PUSH_RATE_PER_MIN` | `600` | /push token-bucket capacity per calling IP (burst = capacity, refilled continuously) |
+| `GATEWAY_REGISTER_RATE_PER_MIN` | `120` | Same for /register |
+| `GATEWAY_PRUNE_INTERVAL_SECONDS` | `86400` | How often the stale-token sweep runs; `0` disables it |
+| `GATEWAY_TOKEN_TTL_DAYS` | `60` | Registrations unseen this long are swept |
+
+Logging hygiene: routing IDs and device tokens are logged as prefixes only,
+and the sealed `preview` is never logged.
 
 When `APNS_KEY_PATH` / `APNS_KEY_ID` / `APNS_TEAM_ID` are all set, a real
 `APNsPushSender` (APNSwift, JWT .p8 auth over HTTP/2) is used. When unset, the
@@ -71,8 +124,10 @@ share a `GATEWAY_SHARED_SECRET` / `RELAY_PUSH_SHARED_SECRET` pair.
 
 | File | Role |
 |---|---|
-| `Sources/push-gateway/entry.swift` | `@main`, `configure(...)` |
+| `Sources/push-gateway/entry.swift` | `@main`, `configure(...)`, pruner wiring |
 | `Sources/push-gateway/GatewayConfig.swift` | `GATEWAY_*` / `APNS_*` env parsing |
-| `Sources/push-gateway/TokenStore.swift` | actor over `tokens.json` (routingID → tokens) |
-| `Sources/push-gateway/PushSender.swift` | sender protocol, APNs impl, logging fallback, payload |
-| `Sources/push-gateway/Routes.swift` | routes, validation, shared-secret check, pruning |
+| `Sources/push-gateway/TokenStore.swift` | actor over `tokens.json` (routingID → tokens), stale sweep |
+| `Sources/push-gateway/PushSender.swift` | sender protocol, APNs impl, logging fallback, payloads + request headers |
+| `Sources/push-gateway/Routes.swift` | routes, validation, shared-secret + rate-limit checks, pruning |
+| `Sources/push-gateway/RateLimiter.swift` | per-IP token buckets |
+| `Sources/push-gateway/StaleTokenPruner.swift` | periodic stale-registration sweep |

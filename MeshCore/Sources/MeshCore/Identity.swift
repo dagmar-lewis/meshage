@@ -167,6 +167,11 @@ public final class SoftwareIdentityKeystore: IdentityKeystore, @unchecked Sendab
         self.publicBundle = IdentityPublicBundle(signing: signing.publicKey, agreement: agreement.publicKey)
     }
 
+    /// Raw P-256 private key bytes for software-key persistence (the relay's
+    /// `relay-identity.json`). Never used for Secure Enclave identities.
+    public var signingKeyRawRepresentation: Data { signingKey.rawRepresentation }
+    public var agreementKeyRawRepresentation: Data { agreementKey.rawRepresentation }
+
     public func sign(_ data: Data) throws -> Data {
         try signingKey.signature(for: data).derRepresentation
     }

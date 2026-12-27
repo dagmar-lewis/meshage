@@ -1,0 +1,453 @@
+{
+  "uid": "meshage-relay",
+  "title": "Meshage Relay",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "type": "row",
+      "title": "Health & storage",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "type": "stat",
+      "title": "Relay up",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 1
+      },
+      "targets": [
+        {
+          "expr": "meshage_relay_up",
+          "legendFormat": "Relay up"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Connected sessions",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 1
+      },
+      "targets": [
+        {
+          "expr": "meshage_relay_sessions_connected",
+          "legendFormat": "Connected sessions"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Inbox depth",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 1
+      },
+      "targets": [
+        {
+          "expr": "meshage_relay_inbox_depth",
+          "legendFormat": "Inbox depth"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Registrations",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 1
+      },
+      "targets": [
+        {
+          "expr": "meshage_relay_registrations",
+          "legendFormat": "Registrations"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Blob bytes stored",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 5
+      },
+      "targets": [
+        {
+          "expr": "meshage_relay_blob_bytes_stored",
+          "legendFormat": "Blob bytes stored"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Free space",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 5
+      },
+      "targets": [
+        {
+          "expr": "meshage_relay_free_bytes",
+          "legendFormat": "Free space"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Active blocks",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 5
+      },
+      "targets": [
+        {
+          "expr": "meshage_relay_blocks",
+          "legendFormat": "Active blocks"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Open reports",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 5
+      },
+      "targets": [
+        {
+          "expr": "meshage_relay_reports_pending",
+          "legendFormat": "Open reports"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "row",
+      "title": "Traffic",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 9
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Routed / live / pushed / acked",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 10
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(meshage_relay_events_total{event=\"messages_routed\"}[5m]))",
+          "legendFormat": "routed/s"
+        },
+        {
+          "expr": "sum(rate(meshage_relay_events_total{event=\"messages_delivered_live\"}[5m]))",
+          "legendFormat": "live/s"
+        },
+        {
+          "expr": "sum(rate(meshage_relay_events_total{event=\"messages_pushed\"}[5m]))",
+          "legendFormat": "pushed/s"
+        },
+        {
+          "expr": "sum(rate(meshage_relay_events_total{event=\"envelopes_acked\"}[5m]))",
+          "legendFormat": "acked/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Fetch / push hook latency (p95)",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 10
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(meshage_relay_fetch_latency_seconds_bucket[5m])) by (le))",
+          "legendFormat": "fetch p95"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(meshage_relay_push_hook_latency_seconds_bucket[5m])) by (le))",
+          "legendFormat": "push hook p95"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Queue age & inbox commit latency (p95)",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 18
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(meshage_relay_queue_age_seconds_bucket[5m])) by (le))",
+          "legendFormat": "queue age p95"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(meshage_relay_inbox_commit_latency_seconds_bucket[5m])) by (le))",
+          "legendFormat": "inbox commit p95"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Route latency (mean + p95)",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 18
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(meshage_relay_route_latency_seconds_bucket[5m])) by (le))",
+          "legendFormat": "route p95"
+        },
+        {
+          "expr": "rate(meshage_relay_route_latency_seconds_sum[5m]) / rate(meshage_relay_route_latency_seconds_count[5m])",
+          "legendFormat": "route mean"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "row",
+      "title": "Rejections, eviction & quarantine",
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 27
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Rejections by reason",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 28
+      },
+      "targets": [
+        {
+          "expr": "sum by (reason) (rate(meshage_relay_rejections_total[5m]))",
+          "legendFormat": "{{reason}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Evicted / expired / quarantined / shadow-dropped",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 28
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(meshage_relay_events_total{event=\"envelopes_evicted\"}[5m]))",
+          "legendFormat": "evicted/s"
+        },
+        {
+          "expr": "sum(rate(meshage_relay_events_total{event=\"envelopes_expired\"}[5m]))",
+          "legendFormat": "expired/s"
+        },
+        {
+          "expr": "sum(rate(meshage_relay_events_total{event=\"messages_quarantined\"}[5m]))",
+          "legendFormat": "quarantined/s"
+        },
+        {
+          "expr": "sum(rate(meshage_relay_events_total{event=\"shadow_dropped\"}[5m]))",
+          "legendFormat": "shadow-dropped/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Reports, cards, rotation, load shedding",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 36
+      },
+      "targets": [
+        {
+          "expr": "increase(meshage_relay_events_total{event=\"reports_recorded\"}[1h])",
+          "legendFormat": "reports/h"
+        },
+        {
+          "expr": "increase(meshage_relay_events_total{event=\"cards_published\"}[1h])",
+          "legendFormat": "cards/h"
+        },
+        {
+          "expr": "increase(meshage_relay_events_total{event=\"identity_rotations\"}[24h])",
+          "legendFormat": "rotations/24h"
+        },
+        {
+          "expr": "increase(meshage_relay_events_total{event=\"load_shed_activations\"}[1h])",
+          "legendFormat": "load shed activations/h"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "HTTP fallback API",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 36
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(meshage_relay_events_total{event=\"http_requests\"}[5m]))",
+          "legendFormat": "requests/s"
+        },
+        {
+          "expr": "sum(rate(meshage_relay_rejections_total{reason=\"httpAuth\"}[5m]))",
+          "legendFormat": "auth rejections/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    }
+  ],
+  "templating": {
+    "list": []
+  }
+}

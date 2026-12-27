@@ -1,3 +1,4 @@
+import RelayCore
 import Vapor
 
 /// The ONE relay image (PLAN §7): `@main` entry point. `configure(_:)` is the
@@ -5,6 +6,14 @@ import Vapor
 @main
 enum RelayEntryPoint {
     static func main() async throws {
+        // Docker HEALTHCHECK: ask the running server's /ready and exit with
+        // its verdict, so an unhealthy container is restarted by the engine.
+        if CommandLine.arguments.contains("--healthcheck") {
+            let port = ProcessInfo.processInfo.environment["RELAY_PORT"].flatMap { Int($0) } ?? RelayConfig().port
+            let healthy = await probeReady(port: port)
+            exit(healthy ? 0 : 1)
+        }
+        if handleMaintenanceCommand() { return }
         let env = try Environment.detect()
         let app = try await Application.make(env)
         do {
@@ -18,6 +27,54 @@ enum RelayEntryPoint {
         try await app.asyncShutdown()
     }
 
+    /// Built-in offline maintenance commands (run before Vapor boots):
+    ///   relay --backup <dir>           online-consistent snapshot (safe while serving)
+    ///   relay --restore <dir> [--force] restore a verified snapshot into RELAY_DATA_DIR
+    ///   relay --verify <dir>           verify checksums + manifest only
+    static func handleMaintenanceCommand() -> Bool {
+        let args = CommandLine.arguments
+        func value(after flag: String) -> String? {
+            guard let index = args.firstIndex(of: flag), index + 1 < args.count else { return nil }
+            return args[index + 1]
+        }
+        let dataDir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["RELAY_DATA_DIR"] ?? RelayConfig().dataDir)
+        do {
+            if let backupPath = value(after: "--backup") {
+                let target = URL(fileURLWithPath: backupPath)
+                try RelayBackup.backup(dataDir: dataDir, to: target)
+                print("backup complete: \(target.path) (data: \(dataDir.path))")
+                return true
+            }
+            if let verifyPath = value(after: "--verify") {
+                let manifest = try RelayBackup.verify(backupDir: URL(fileURLWithPath: verifyPath))
+                print("backup OK: \(manifest.files.count) files, schema v\(manifest.schemaVersion)")
+                return true
+            }
+            if let restorePath = value(after: "--restore") {
+                let source = URL(fileURLWithPath: restorePath)
+                let force = args.contains("--force")
+                let manifest = try RelayBackup.restore(from: source, to: dataDir, force: force)
+                print("restore complete: \(manifest.files.count) files -> \(dataDir.path)")
+                return true
+            }
+        } catch {
+            FileHandle.standardError.write(Data("relay maintenance command failed: \(error)\n".utf8))
+            exit(1)
+        }
+        return false
+    }
+
+    /// GET http://127.0.0.1:<port>/ready with a short timeout.
+    static func probeReady(port: Int) async -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/ready") else { return false }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 4
+        config.timeoutIntervalForResource = 4
+        guard let (_, response) = try? await URLSession(configuration: config).data(from: url),
+              let http = response as? HTTPURLResponse else { return false }
+        return http.statusCode == 200
+    }
+
     /// Env-driven bootstrap: build services from environment variables
     /// (RELAY_* — see `RelayConfig`), wire routes, start the TTL sweep.
     /// `RELAY_LOG_LEVEL` (debug/info/...) turns up handshake/routing logs.
@@ -26,12 +83,12 @@ enum RelayEntryPoint {
            let level = Logger.Level(rawValue: raw) {
             app.logger.logLevel = level
         }
-        let services = RelayServices(config: RelayConfig.fromEnvironment(), logger: app.logger)
-        // Async routes auto-collect request bodies against this cap BEFORE the
-        // handler runs — Vapor's 16 KiB default 413'd every real attachment
-        // upload (M5) no matter what the handler did. Raise it to the blob
-        // limit (+ slack for envelope overhead).
-        app.routes.defaultMaxBodySize = Vapor.ByteCount(value: Int(services.config.maxBlobBytes + 1_024))
+        let services = try RelayServices(config: RelayConfig.fromEnvironment(), logger: app.logger)
+        // The body cap stays at Vapor's small default: every route except the
+        // blob upload receives a few hundred bytes, and PUT /blob streams its
+        // body itself (see Routes.swift) under RELAY_MAX_BLOB_BYTES. Raising
+        // the global cap to the blob limit let any unauthenticated caller make
+        // the relay allocate 25 MiB per request on any route.
         try await configure(app, services: services)
     }
 

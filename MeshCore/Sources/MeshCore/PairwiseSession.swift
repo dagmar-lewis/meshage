@@ -52,7 +52,19 @@ public struct SoftwareAgreementKey: AgreementKeySource, @unchecked Sendable {
 /// - AEAD: AES-128-GCM, random 12-byte nonce prepended to ciphertext.
 /// - Counters are kept by the caller (persisted per conversation); the session is
 ///   stateless across calls so it can be rebuilt from the persisted chain position.
+///
+/// Two wire-body layouts share the ratchet:
+/// - **v1** `nonce ‖ ciphertext ‖ tag` — what every peer understands.
+/// - **v2 ("bound")** `"MSG2" ‖ nonce ‖ ciphertext ‖ tag`, sealed with the
+///   envelope's `headerBytes()` as additional authenticated data so a
+///   ciphertext is cryptographically tied to its own header. A sender uses v2
+///   only for peers that advertised `Capability.aadBody`; receivers accept
+///   either. A v1 body that happens to begin with the 4-byte marker (odds
+///   2⁻³²) fails to open rather than decrypting wrongly.
 public final class PairwiseSession: Sendable {
+    /// Marker prefix of a bound (v2) body.
+    public static let boundBodyMagic = Data("MSG2".utf8)
+
     private let rootKey: Data
 
     public init(sharedSecret: Data, context: String) {
@@ -91,30 +103,46 @@ public final class PairwiseSession: Sendable {
 
     public static func initialChainKey(rootKey: Data) -> Data { rootKey }
 
+    /// True when `body` carries the bound (v2) marker.
+    public static func isBoundBody(_ body: Data) -> Bool {
+        body.starts(with: boundBodyMagic)
+    }
+
     // MARK: Encrypt / decrypt
 
     /// Encrypt one message with the chain key at position `counter`.
     /// Returns the wire body (nonce ‖ ciphertext); does NOT advance chains.
-    public func encrypt(_ plaintext: Data, chainKey: Data) throws -> Data {
+    /// With `aad`, the body is bound (v2): the caller's header is authenticated
+    /// and must be supplied again to decrypt.
+    public func encrypt(_ plaintext: Data, chainKey: Data, aad: Data? = nil) throws -> Data {
         let key = Self.messageKey(chainKey)
         let nonce = Self.randomNonce()
-        let sealed = try AES.GCM.seal(plaintext, using: key, nonce: .init(data: nonce))
-        var out = nonce
+        let sealed = try AES.GCM.seal(plaintext, using: key, nonce: .init(data: nonce), authenticating: aad ?? Data())
+        var out = aad == nil ? Data() : Self.boundBodyMagic
+        out.append(nonce)
         out.append(sealed.ciphertext + sealed.tag)
         return out
     }
 
     /// Decrypt a wire body produced by `encrypt` with the chain key at that message's position.
-    public func decrypt(_ body: Data, chainKey: Data) throws -> Data {
-        guard body.count > 28 else { // 12 nonce + 16 tag minimum
+    /// A bound body requires the same `aad` it was sealed with; a v1 body
+    /// ignores `aad` entirely, so a receiver that expects v2 from a peer still
+    /// opens whatever that peer sent before it upgraded.
+    public func decrypt(_ body: Data, chainKey: Data, aad: Data? = nil) throws -> Data {
+        let isBound = Self.isBoundBody(body)
+        var wire = Data(body)
+        if isBound {
+            wire = wire.dropFirst(Self.boundBodyMagic.count)
+        }
+        guard wire.count > 28 else { // 12 nonce + 16 tag minimum
             throw MeshCoreError.cryptoFailure("session body too short")
         }
-        let nonce = body.prefix(12)
-        let rest = body.dropFirst(12)
+        let nonce = wire.prefix(12)
+        let rest = wire.dropFirst(12)
         let tag = rest.suffix(16)
         let ct = rest.dropLast(16)
         let box = try AES.GCM.SealedBox(nonce: .init(data: nonce), ciphertext: ct, tag: tag)
-        return try AES.GCM.open(box, using: Self.messageKey(chainKey))
+        return try AES.GCM.open(box, using: Self.messageKey(chainKey), authenticating: isBound ? (aad ?? Data()) : Data())
     }
 
     static func randomNonce() -> Data {
@@ -126,16 +154,16 @@ public final class PairwiseSession: Sendable {
 
 public extension PairwiseSession {
     /// Seal an `InnerPayload` as a message body for this session.
-    func seal(payload: InnerPayload, chainKey: Data) throws -> Data {
+    func seal(payload: InnerPayload, chainKey: Data, aad: Data? = nil) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let plaintext = try encoder.encode(payload)
-        return try encrypt(plaintext, chainKey: chainKey)
+        return try encrypt(plaintext, chainKey: chainKey, aad: aad)
     }
 
     /// Open a message body into an `InnerPayload`.
-    func openPayload(_ body: Data, chainKey: Data) throws -> InnerPayload {
-        let plaintext = try decrypt(body, chainKey: chainKey)
+    func openPayload(_ body: Data, chainKey: Data, aad: Data? = nil) throws -> InnerPayload {
+        let plaintext = try decrypt(body, chainKey: chainKey, aad: aad)
         return try JSONDecoder().decode(InnerPayload.self, from: plaintext)
     }
 }

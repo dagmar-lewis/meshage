@@ -23,15 +23,15 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>5</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>MeshageAppGroup</key>
+	<string>group.app.meshage</string>
+	<key>MeshageKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)app.meshage.shared</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<!-- Any-URL contract (PLAN-v5 §3): users point the app at arbitrary
-		     self-hosted relay URLs, including plain-HTTP LAN/bare-IP relays
-		     without certificates. Message content is end-to-end encrypted
-		     regardless; TLS is recommended in the self-host guide. -->
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
@@ -57,6 +57,13 @@
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>

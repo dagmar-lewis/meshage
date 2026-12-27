@@ -19,36 +19,35 @@ struct AddContactView: View {
     }
 
     var body: some View {
-        VStack(spacing: Theme.Space.lg) {
-            Button {
-                showScanner = true
-            } label: {
-                Label("Scan contact card", systemImage: "qrcode.viewfinder")
+        ScrollView {
+            VStack(spacing: Theme.Space.lg) {
+                scanPanel
+
+                HStack(spacing: Theme.Space.sm) {
+                    Hairline()
+                    Text("or")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Palette.textTertiary)
+                    Hairline()
+                }
+
+                pastePanel
+
+                Label(
+                    "Cards carry a public key and how to reach you — never a secret.",
+                    systemImage: "lock.fill"
+                )
+                .font(.footnote)
+                .foregroundStyle(Palette.textSecondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, Theme.Space.lg)
             }
-            .buttonStyle(PrimaryButtonStyle())
-            .padding(.horizontal, Theme.Space.lg)
-
-            Text("or paste a card payload")
-                .font(.caption)
-                .foregroundStyle(Palette.textTertiary)
-
-            TextField("meshage://card?d=…", text: $pasteField)
-                .textFieldStyle(.plain)
-                .font(.system(size: 13, design: .monospaced))
-                .padding(Theme.Space.sm)
-                .background(Palette.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.md))
-                .padding(.horizontal, Theme.Space.lg)
-                .submitLabel(.done)
-                .onSubmit(addPasted)
-
-            Button("Add from paste", action: addPasted)
-                .buttonStyle(SecondaryButtonStyle())
-                .padding(.horizontal, Theme.Space.lg)
-                .disabled(pasteField.trimmingCharacters(in: .whitespaces).isEmpty)
-
-            Spacer()
+            .padding(.horizontal, Theme.Space.md)
+            .padding(.top, Theme.Space.sm)
+            .padding(.bottom, Theme.Space.xl)
+            .frame(maxWidth: 520)
+            .frame(maxWidth: .infinity)
         }
-        .padding(.top, Theme.Space.xl)
         .background(Palette.background)
         .navigationTitle("Add contact")
         .navigationBarTitleDisplayMode(.inline)
@@ -61,12 +60,94 @@ struct AddContactView: View {
         }
         .overlay(alignment: .top) {
             if let status {
-                StatusBanner(status: status)
-                    .padding(.top, Theme.Space.lg)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                Group {
+                    switch status {
+                    case let .added(alias):
+                        StatusToast(kind: .success("Added \(alias)"))
+                    case let .error(text):
+                        StatusToast(kind: .error(text))
+                    }
+                }
+                .padding(.top, Theme.Space.sm)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .animation(Theme.Motion.defaultSpring, value: status)
+    }
+
+    private var scanPanel: some View {
+        Button {
+            showScanner = true
+        } label: {
+            VStack(spacing: Theme.Space.sm) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 28, style: .continuous)
+                        .fill(Palette.accentSoft)
+                    Image(systemName: "qrcode.viewfinder")
+                        .font(.system(size: 42, weight: .regular))
+                        .foregroundStyle(Palette.accent)
+                }
+                .frame(width: 92, height: 92)
+
+                Text("Scan their card")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Palette.textPrimary)
+                Text("Point your camera at the QR code on their My card screen.")
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 280)
+
+                Text("Open scanner")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Palette.accent)
+                    .padding(.horizontal, Theme.Space.md)
+                    .padding(.vertical, Theme.Space.xs)
+                    .background(Palette.accentSoft, in: Capsule())
+                    .padding(.top, Theme.Space.xxs)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, Theme.Space.xl)
+            .padding(.horizontal, Theme.Space.md)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .strokeBorder(Palette.accent.opacity(0.35), style: StrokeStyle(lineWidth: 1.25, dash: [7, 5]))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Scan contact card. Opens the camera.")
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private var pastePanel: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            Text("Paste a card")
+                .font(.headline)
+                .foregroundStyle(Palette.textPrimary)
+            Text("If someone sent you their card as text or a link, paste it here.")
+                .font(.footnote)
+                .foregroundStyle(Palette.textSecondary)
+            TextField("meshage://card?d=…", text: $pasteField, axis: .vertical)
+                .lineLimit(1...3)
+                .textFieldStyle(.plain)
+                .font(Theme.Mono.font(.footnote, weight: .medium))
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .padding(Theme.Space.sm)
+                .background(Palette.surfaceSunken, in: RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
+                .submitLabel(.done)
+                .onSubmit(addPasted)
+                .padding(.top, Theme.Space.xxs)
+            Button("Add from paste", action: addPasted)
+                .buttonStyle(SecondaryButtonStyle())
+                .disabled(pasteField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .padding(.top, Theme.Space.xxs)
+        }
+        .padding(Theme.Space.md)
+        .cardSurface(radius: Theme.Radius.card)
     }
 
     private func addPasted() {
@@ -113,31 +194,6 @@ struct AddContactView: View {
         guard let data = raw.data(using: .utf8),
               let endpoints = try? JSONDecoder().decode([Endpoint].self, from: data) else { return [] }
         return endpoints
-    }
-}
-
-struct StatusBanner: View {
-    let status: AddContactView.Status
-
-    var body: some View {
-        switch status {
-        case let .added(alias):
-            Label("Added \(alias)", systemImage: "checkmark.circle.fill")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(Palette.accent)
-                .padding(.horizontal, Theme.Space.lg)
-                .padding(.vertical, Theme.Space.sm)
-                .background(Palette.surface, in: Capsule())
-                .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
-        case let .error(text):
-            Label(text, systemImage: "exclamationmark.triangle.fill")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(Palette.bubbleOutgoingText)
-                .padding(.horizontal, Theme.Space.lg)
-                .padding(.vertical, Theme.Space.sm)
-                .background(Palette.unreachable, in: Capsule())
-                .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
-        }
     }
 }
 

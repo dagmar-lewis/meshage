@@ -175,6 +175,10 @@ struct SecureEnclaveAgreementKey: AgreementKeySource {
 struct SecKeyKeystore: IdentityKeystore {
     let signingKey: SecKey
     let publicBundle: IdentityPublicBundle
+    /// ECDH source for HPKE open (call signaling). CryptoKit's HPKE.Recipient
+    /// cannot wrap a Secure Enclave key, so open goes through `HPKEOpen`
+    /// with this source's ECDH primitive (works for software and SE keys).
+    var agreementSource: AgreementKeySource?
 
     func sign(_ data: Data) throws -> Data {
         try KeyMaterial.sign(data, with: signingKey)
@@ -194,6 +198,15 @@ struct SecKeyKeystore: IdentityKeystore {
     }
 
     func open(_ body: SealedBody, info: Data) throws -> Data {
-        throw MeshCoreError.cryptoFailure("open via PairwiseSession")
+        guard let agreementSource else {
+            throw MeshCoreError.cryptoFailure("no agreement key for HPKE open")
+        }
+        return try HPKEOpen.open(
+            enc: body.enc,
+            ciphertext: body.ct,
+            info: info,
+            recipientPublicKey: publicBundle.agreement,
+            sharedSecret: { try agreementSource.sharedSecretBytes(with: $0) }
+        )
     }
 }

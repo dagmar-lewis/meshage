@@ -10,6 +10,9 @@ struct MyCardView: View {
 
     @State private var qrImage: UIImage?
     @State private var copied = false
+    @State private var publishing = false
+    @State private var publishedLink: String?
+    @State private var publishError: String?
 
     private var card: ContactCard {
         identity.contactCard(
@@ -19,51 +22,96 @@ struct MyCardView: View {
         )
     }
 
+    private var payload: String {
+        (try? CardCodec.qrPayload(for: card)) ?? ""
+    }
+
     var body: some View {
-        VStack(spacing: Theme.Space.lg) {
-            VStack(spacing: Theme.Space.md) {
-                AvatarView(alias: identity.alias.isEmpty ? "?" : identity.alias, size: 72)
-                VStack(spacing: Theme.Space.xxs) {
-                    Text(identity.alias.isEmpty ? "Your name" : identity.alias)
-                        .font(.title2.weight(.bold))
-                    FingerprintView(fingerprint: identity.displayFingerprint)
+        ScrollView {
+            VStack(spacing: Theme.Space.lg) {
+                VStack(spacing: Theme.Space.sm) {
+                    AvatarView(
+                        alias: identity.alias.isEmpty ? "?" : identity.alias,
+                        size: 88,
+                        seed: identity.routingID
+                    )
+                    VStack(spacing: Theme.Space.xxs) {
+                        Text(identity.alias.isEmpty ? "Your name" : identity.alias)
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(Palette.textPrimary)
+                        Text("Your card")
+                            .font(.footnote)
+                            .foregroundStyle(Palette.textSecondary)
+                        let trimmedBio = identity.bio.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedBio.isEmpty {
+                            Text(trimmedBio)
+                                .font(.subheadline)
+                                .foregroundStyle(Palette.textSecondary)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(3)
+                                .padding(.top, 2)
+                        }
+                    }
                 }
-            }
-            .padding(.top, Theme.Space.xl)
+                .padding(.top, Theme.Space.sm)
 
-            Group {
-                if let qrImage {
-                    Image(uiImage: qrImage)
-                        .interpolation(.none)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: 280)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: Theme.Radius.lg))
-                        .padding(Theme.Space.xs)
+                IdentityRibbon(fingerprint: identity.displayFingerprint, state: .verified)
+
+                qrCard
+
+                HStack(spacing: Theme.Space.xs) {
+                    ShareLink(item: payload) {
+                        Label("Share card", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .accessibilityLabel("Share your contact card")
+
+                    Button {
+                        copyPayload()
+                    } label: {
+                        Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    }
+                    .buttonStyle(SecondaryButtonStyle())
+                    .accessibilityLabel(copied ? "Card payload copied" : "Copy card payload")
+                }
+
+                if let publishedLink {
+                    VStack(spacing: Theme.Space.xs) {
+                        ShareLink(item: publishedLink) {
+                            Label("Share card link", systemImage: "link")
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
+                        Text(publishedLink)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(Palette.textSecondary)
+                            .lineLimit(2)
+                            .textSelection(.enabled)
+                    }
                 } else {
-                    ProgressView()
-                        .frame(width: 200, height: 200)
+                    Button {
+                        Task { await publishCardLink() }
+                    } label: {
+                        Label(publishing ? "Publishing…" : "Publish share link", systemImage: "link")
+                    }
+                    .buttonStyle(SecondaryButtonStyle())
+                    .disabled(publishing)
                 }
+                if let publishError {
+                    Text(publishError)
+                        .font(.footnote)
+                        .foregroundStyle(Palette.unreachable)
+                        .multilineTextAlignment(.center)
+                }
+
+                Label("Your identity is stored only on this device.", systemImage: "lock.fill")
+                    .font(.footnote)
+                    .foregroundStyle(Palette.textSecondary)
+                    .multilineTextAlignment(.center)
             }
-            .padding(Theme.Space.md)
-            .background(Palette.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.lg))
-            .shadow(color: .black.opacity(0.06), radius: 12, y: 4)
-
-            Text("Friends scan this to add you. It carries your public key and how you can be reached — never any secret.")
-                .font(.footnote)
-                .foregroundStyle(Palette.textSecondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, Theme.Space.xl)
-
-            Button {
-                copyPayload()
-            } label: {
-                Label(copied ? "Copied" : "Copy card payload", systemImage: copied ? "checkmark" : "doc.on.doc")
-            }
-            .buttonStyle(SecondaryButtonStyle())
-            .padding(.horizontal, Theme.Space.lg)
-
-            Spacer()
+            .padding(.horizontal, Theme.Space.md)
+            .padding(.bottom, Theme.Space.xl)
+            .frame(maxWidth: 480)
+            .frame(maxWidth: .infinity)
         }
         .background(Palette.background)
         .navigationTitle("My card")
@@ -74,6 +122,36 @@ struct MyCardView: View {
             }
         }
         .task { await generateQR() }
+    }
+
+    private var qrCard: some View {
+        VStack(spacing: Theme.Space.md) {
+            Group {
+                if let qrImage {
+                    Image(uiImage: qrImage)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: 236)
+                        .padding(Theme.Space.sm)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
+                } else {
+                    ProgressView()
+                        .frame(width: 200, height: 200)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, Theme.Space.sm)
+
+            Text("Friends scan this to add you. It carries your public key and how you can be reached — never any secret.")
+                .font(.footnote)
+                .foregroundStyle(Palette.textSecondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, Theme.Space.xs)
+        }
+        .padding(Theme.Space.md)
+        .frame(maxWidth: .infinity)
+        .cardSurface(radius: Theme.Radius.card)
     }
 
     private func generateQR() async {
@@ -88,9 +166,47 @@ struct MyCardView: View {
     }
 
     private func copyPayload() {
-        UIPasteboard.general.string = (try? CardCodec.qrPayload(for: card)) ?? ""
+        UIPasteboard.general.string = payload
         copied = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { copied = false }
+    }
+
+    /// Publish the signed card to our relay (`PUT /card/:routingID`) so the
+    /// QR payload can be replaced by a short link friends can tap. The relay
+    /// stores only the public card JSON and serves it at /c/:routingID.
+    @MainActor
+    private func publishCardLink() async {
+        guard !publishing else { return }
+        publishError = nil
+        guard let rawRelay = store.setting(SettingKey.relayURL),
+              let base = RelayURL.normalize(rawRelay)?.baseURL,
+              let url = URL(string: base)?.appendingPathComponent("card").appendingPathComponent(identity.routingID) else {
+            publishError = "Set your relay in Settings first."
+            return
+        }
+        publishing = true
+        defer { publishing = false }
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let cardData = try encoder.encode(card)
+            let sha = Hashing.sha256Hex(cardData)
+            let sig = try identity.keystore.sign(Data("PUT-CARD:\(identity.routingID):\(sha)".utf8))
+            var request = URLRequest(url: url)
+            request.httpMethod = "PUT"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(identity.bundle.base64, forHTTPHeaderField: "X-Chat-Sender")
+            request.setValue(sig.base64EncodedString(), forHTTPHeaderField: "X-Chat-Sig")
+            request.httpBody = cardData
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw MeshCoreError.transportClosed
+            }
+            _ = data
+            publishedLink = "\(base)/c/\(identity.routingID)"
+        } catch {
+            publishError = "Could not publish the card link. Check your relay and try again."
+        }
     }
 
     private func myEndpoints() -> [Endpoint] {

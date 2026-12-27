@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import MeshCore
+import OSLog
 import WebRTC
 
 /// Callbacks the call state machine needs from the media stack. All fire on
@@ -132,7 +133,7 @@ final class WebRTCCallSession: NSObject {
             position: cameraPosition
         )
         guard let device = discovery.devices.first(where: { $0.position == cameraPosition }) ?? discovery.devices.first else {
-            print("meshage-call: no camera device — sending audio only")
+            Logger(subsystem: "app.meshage", category: "call").info("no camera device — sending audio only")
             return
         }
         // Smallest format that still covers 720p — battery/thermal friendly.
@@ -151,7 +152,7 @@ final class WebRTCCallSession: NSObject {
             self.capturer = capturer
             try capturer.startCapture(with: device, format: format, fps: 30)
         } catch {
-            print("meshage-call: camera capture failed to start: \(error)")
+            Logger(subsystem: "app.meshage", category: "call").error("camera capture failed to start: \(String(describing: error), privacy: .public)")
         }
     }
 
@@ -244,12 +245,27 @@ final class WebRTCCallSession: NSObject {
         let ok = CallSignal.sdpMatchesFingerprint(sdp, expected: authenticated)
         verifiedRemoteFingerprint = ok
         if !ok {
-            print("meshage-call: SECURITY — remote SDP DTLS fingerprint does not match signed signal")
+            Logger(subsystem: "app.meshage", category: "call").fault("SECURITY — remote SDP DTLS fingerprint does not match signed signal")
         }
         return ok
     }
 
     // MARK: Controls
+
+    /// Route audio to the built-in speaker (or back to the default route:
+    /// receiver for audio calls, speaker for video). CallKit owns activation;
+    /// this only overrides the output port of the active session.
+    func setSpeaker(_ on: Bool) {
+        let session = RTCAudioSession.sharedInstance()
+        session.lockForConfiguration()
+        defer { session.unlockForConfiguration() }
+        do {
+            try session.overrideOutputAudioPort(on ? .speaker : .none)
+        } catch {
+            Logger(subsystem: "app.meshage", category: "call")
+                .info("audio route override failed: \(String(describing: error), privacy: .public)")
+        }
+    }
 
     func setAudioEnabled(_ enabled: Bool) {
         audioTrack?.isEnabled = enabled

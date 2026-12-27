@@ -2,6 +2,7 @@ import MeshCore
 import CryptoKit
 import Foundation
 import Network
+import OSLog
 import Security
 
 // MARK: - WebSocket transport over URLSession (dial side, pinned cert)
@@ -159,7 +160,7 @@ final class PeerSession: NSObject {
     /// peer's fingerprint against what they pinned.
 
     /// Dialer-side handshake: opens with the challenge.
-    func handshakeDialer(myBundle: IdentityPublicBundle, keystore: SecKeyKeystore) async throws -> IdentityPublicBundle {
+    func handshakeDialer(myBundle: IdentityPublicBundle, keystore: any IdentityKeystore) async throws -> IdentityPublicBundle {
         let nonceA = Self.randomHex()
         var open = Envelope(type: .hello, sender: myBundle.base64, body: Data(nonceA.utf8))
         // Opening challenge is unsigned; identity proof comes in step 3.
@@ -192,7 +193,7 @@ final class PeerSession: NSObject {
     }
 
     /// Listener-side handshake: waits for the challenge, mirrors it.
-    func handshakeListener(myBundle: IdentityPublicBundle, keystore: SecKeyKeystore) async throws -> IdentityPublicBundle {
+    func handshakeListener(myBundle: IdentityPublicBundle, keystore: any IdentityKeystore) async throws -> IdentityPublicBundle {
         // Tolerate leading non-envelope frames: URLSessionWebSocketTask clients
         // emit ping/control frames whose bytes can surface as messages before
         // the hello arrives (observed as `00000000` on the simulator).
@@ -256,7 +257,7 @@ final class PeerSession: NSObject {
 final class DirectListener {
     private var listener: NWListener?
     private let myBundle: @MainActor () -> IdentityPublicBundle
-    private let keystore: @MainActor () -> SecKeyKeystore
+    private let keystore: @MainActor () -> any IdentityKeystore
     /// Called when a peer completes handshake on an inbound connection.
     let onSession: @MainActor (String, any PeerTransport) -> Void
 
@@ -264,7 +265,7 @@ final class DirectListener {
 
     init(
         myBundle: @escaping @MainActor () -> IdentityPublicBundle,
-        keystore: @escaping @MainActor () -> SecKeyKeystore,
+        keystore: @escaping @MainActor () -> any IdentityKeystore,
         onSession: @escaping @MainActor (String, any PeerTransport) -> Void
     ) {
         self.myBundle = myBundle
@@ -281,7 +282,8 @@ final class DirectListener {
         } else {
             // Every direct handshake will fail with NO_CERTIFICATE_SET — never
             // start silently broken.
-            print("meshage-listener: starting WITHOUT a TLS identity; direct dials to this listener will fail")
+            Logger(subsystem: "app.meshage", category: "listener")
+                .error("starting WITHOUT a TLS identity; direct dials to this listener will fail")
         }
 
         let params = NWParameters(tls: tlsOptions)
@@ -344,10 +346,10 @@ final class DirectListener {
             do {
                 let bundle = try await peer.handshakeListener(myBundle: myBundle, keystore: ks)
                 guard let fp = bundle.fingerprint else { return }
-                print("meshage-listen: handshake ok from \(fp.hexString.prefix(16))")
+                Logger(subsystem: "app.meshage", category: "listener").info("handshake ok from \(fp.hexString.prefix(16), privacy: .public)")
                 self.onSession(fp.hexString, session)
             } catch {
-                print("meshage-listen: handshake failed: \(error)")
+                Logger(subsystem: "app.meshage", category: "listener").info("handshake failed: \(String(describing: error), privacy: .public)")
                 connection.cancel()
             }
         }
@@ -389,7 +391,7 @@ final class NWWebSocketTransport: PeerTransport {
                     continuation.resume(returning: try Envelope.decode(data))
                 } catch {
                     // Debug instrumentation: show non-envelope frames verbatim.
-                    print("meshage-listen: skipping non-envelope frame (\(data.count) bytes)")
+                    Logger(subsystem: "app.meshage", category: "listener").debug("skipping non-envelope frame (\(data.count) bytes)")
                     continuation.resume(throwing: MeshCoreError.invalidEnvelope("undecodable frame"))
                 }
             }

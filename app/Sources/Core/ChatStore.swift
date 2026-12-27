@@ -2,6 +2,7 @@ import MeshCore
 import Combine
 import Foundation
 import GRDB
+import OSLog
 
 /// Observable store over contacts, conversations and messages (PLAN §9).
 /// Persistence only — crypto and transport live in MessageService.
@@ -14,6 +15,13 @@ final class ChatStore: ObservableObject {
     /// conversation id -> messages (sorted by ts then seq).
     @Published private(set) var messagesByConv: [String: [Message]] = [:]
     @Published private(set) var blocked: [Contact] = []
+    /// message id -> reactions on it (PLAN-v5 §6.3 rich messages).
+    @Published private(set) var reactionsByMessage: [String: [Reaction]] = [:]
+    /// Messages from senders who are not contacts, awaiting a decision.
+    @Published private(set) var pendingRequests: [MessageRequest] = []
+    /// Local call log rows (`.callLog`) across every conversation, newest
+    /// first — drives the Calls tab.
+    @Published private(set) var callHistory: [Message] = []
 
     private var cancellables = Set<AnyCancellable>()
     private var observedConvs = Set<String>()
@@ -21,6 +29,7 @@ final class ChatStore: ObservableObject {
     init(database: AppDatabase) {
         self.database = database
         observeAll()
+        observeExtras()
     }
 
     private func observeAll() {
@@ -41,6 +50,56 @@ final class ChatStore: ObservableObject {
                 for conv in conversations where self?.observedConvs.contains(conv.id) != true {
                     self?.observeMessages(conv: conv.id)
                 }
+            }
+        )
+        .store(in: &cancellables)
+    }
+
+    /// Reactions and requests are small tables — one observation each, for
+    /// every conversation, rather than one per thread.
+    private func observeExtras() {
+        let reader = database.dbWriter
+        ValueObservation.trackingConstantRegion { db -> [Reaction] in
+            try Reaction.order { $0.ts.asc }.fetchAll(db)
+        }
+        .publisher(in: reader, scheduling: .immediate)
+        .sink(
+            receiveCompletion: { _ in },
+            receiveValue: { [weak self] reactions in
+                var grouped: [String: [Reaction]] = [:]
+                for reaction in reactions {
+                    grouped[reaction.messageID, default: []].append(reaction)
+                }
+                self?.reactionsByMessage = grouped
+            }
+        )
+        .store(in: &cancellables)
+
+        ValueObservation.trackingConstantRegion { db -> [MessageRequest] in
+            try MessageRequest.order { $0.ts.asc }.fetchAll(db)
+        }
+        .publisher(in: reader, scheduling: .immediate)
+        .sink(
+            receiveCompletion: { _ in },
+            receiveValue: { [weak self] requests in
+                self?.pendingRequests = requests
+            }
+        )
+        .store(in: &cancellables)
+
+        // The Calls tab: every local call-log row, newest first.
+        ValueObservation.trackingConstantRegion { db -> [Message] in
+            try Message.fetchAll(
+                db,
+                sql: "SELECT * FROM message WHERE kind = ? ORDER BY ts DESC, id DESC",
+                arguments: [Message.Kind.callLog.rawValue]
+            )
+        }
+        .publisher(in: reader, scheduling: .immediate)
+        .sink(
+            receiveCompletion: { _ in },
+            receiveValue: { [weak self] calls in
+                self?.callHistory = calls
             }
         )
         .store(in: &cancellables)
@@ -99,10 +158,24 @@ final class ChatStore: ObservableObject {
             endpointsJSON: String(data: endpointsData, encoding: .utf8) ?? "[]",
             tailscaleInvite: card.tailscaleInvite,
             isBlocked: false,
-            addedAt: Date().timeIntervalSince1970
+            addedAt: Date().timeIntervalSince1970,
+            capsJSON: PeerCapabilities(card.caps ?? []).json,
+            bio: Self.normalizedBio(card.bio)
         )
 
         _ = try? database.dbWriter.write { db in
+            if var existing = try Contact.fetchOne(db, key: routingID) {
+                // Re-adding refreshes the card's hints (relay, endpoints,
+                // capabilities) but keeps what only this device knows.
+                existing.bundle = identity.base64
+                existing.relayURL = card.relay
+                existing.endpointsJSON = contact.endpointsJSON
+                existing.capsJSON = contact.capsJSON
+                if !card.alias.isEmpty { existing.alias = card.alias }
+                if let bio = Self.normalizedBio(card.bio) { existing.bio = bio }
+                try existing.save(db)
+                return
+            }
             var savedContact = contact
             try savedContact.save(db)
             if try Conversation.filter { $0.peerRoutingID == routingID }.fetchOne(db) == nil {
@@ -175,13 +248,112 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    /// Contact rename — local only, never sent to the peer.
+    func renameContact(routingID: String, to name: String?) {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        _ = try? database.dbWriter.write { db in
+            guard var contact = try Contact.fetchOne(db, key: routingID) else { return }
+            contact.customAlias = (trimmed?.isEmpty ?? true) ? nil : trimmed
+            try contact.save(db)
+            // The list title follows the contact for 1:1 threads.
+            if var conv = try Conversation.filter { $0.peerRoutingID == routingID }.fetchOne(db), !conv.isGroup {
+                conv.title = contact.displayName
+                try conv.save(db)
+            }
+        }
+    }
+
+    /// Apply a peer's shared profile (card or `profile` control payload).
+    /// A local `customAlias` rename always wins for display; `alias` is the
+    /// identity's own current name. `nil` fields leave that field unchanged;
+    /// an empty bio clears it.
+    func updateProfile(routingID: String, alias: String?, bio: String?) {
+        _ = try? database.dbWriter.write { db in
+            guard var contact = try Contact.fetchOne(db, key: routingID) else { return }
+            if let alias {
+                let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty, trimmed.count <= 64 {
+                    contact.alias = trimmed
+                    if contact.customAlias == nil,
+                       var conv = try Conversation.filter { $0.peerRoutingID == routingID }.fetchOne(db) {
+                        conv.title = trimmed
+                        try conv.save(db)
+                    }
+                }
+            }
+            if let bio {
+                contact.bio = Self.normalizedBio(bio)
+            }
+            try contact.save(db)
+        }
+    }
+
+    private static func normalizedBio(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return String(trimmed.prefix(140))
+    }
+
+    /// The user compared safety numbers with the contact in person.
+    func markVerified(routingID: String, at date: Date = Date()) {
+        _ = try? database.dbWriter.write { db in
+            guard var contact = try Contact.fetchOne(db, key: routingID) else { return }
+            contact.verifiedAt = date.timeIntervalSince1970
+            try contact.save(db)
+        }
+    }
+
+    /// A capability the peer demonstrated on the wire (a bound body proves
+    /// `aadBody` even when the card predates `caps`).
+    func addCapability(_ capability: String, to routingID: String) {
+        _ = try? database.dbWriter.write { db in
+            guard var contact = try Contact.fetchOne(db, key: routingID), !contact.capabilities.supports(capability) else { return }
+            contact.capabilities.insert(capability)
+            try contact.save(db)
+        }
+    }
+
+    /// Drop queued mail from blocked senders and their request rows.
+    func purgeRequests(from routingID: String) {
+        _ = try? database.dbWriter.write { db in
+            _ = try MessageRequest.filter { $0.senderRoutingID == routingID }.deleteAll(db)
+        }
+    }
+
+    // MARK: Message requests (senders who are not contacts yet)
+
+    /// Keep a decryptable message from a stranger until the user decides.
+    func stageRequest(_ request: MessageRequest) {
+        _ = try? database.dbWriter.write { db in
+            var saved = request
+            try saved.save(db)
+        }
+    }
+
+    func messageRequests(from routingID: String? = nil) -> [MessageRequest] {
+        (try? database.dbWriter.read { db in
+            let all = try MessageRequest.order { $0.ts.asc }.fetchAll(db)
+            guard let routingID else { return all }
+            return all.filter { $0.senderRoutingID == routingID }
+        }) ?? []
+    }
+
+    func deleteRequest(id: String) {
+        _ = try? database.dbWriter.write { db in
+            _ = try MessageRequest.filter { $0.id == id }.deleteAll(db)
+        }
+    }
+
     func deleteContact(routingID: String) {
         _ = try? database.dbWriter.write { db in
             _ = try Contact.filter { $0.routingID == routingID }.deleteAll(db)
+            _ = try MessageRequest.filter { $0.senderRoutingID == routingID }.deleteAll(db)
             let convs = try Conversation.filter { $0.peerRoutingID == routingID }.fetchAll(db)
             for conv in convs {
                 _ = try Message.filter { $0.conv == conv.id }.deleteAll(db)
                 _ = try OutboxItem.filter { $0.conv == conv.id }.deleteAll(db)
+                _ = try GapChain.filter { $0.conv == conv.id }.deleteAll(db)
                 try conv.delete(db)
             }
         }
@@ -247,7 +419,25 @@ final class ChatStore: ObservableObject {
             }
         } catch {
             // A silently failed commit loses the message — never keep it quiet.
-            print("meshage-store: commit failed: \(error.localizedDescription)")
+            Logger(subsystem: "app.meshage", category: "store")
+                .error("commit failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Queue a control envelope (reaction, edit, delete, timer change) that
+    /// has no bubble of its own. It still owns a seq and a ratchet step, so it
+    /// rides the same outbox and retry path as a message.
+    func commitOutgoingControl(messageID: String, convID: String, seq: Int, nextChain: String, envelopeData: Data) {
+        _ = try? database.dbWriter.write { db in
+            guard var conv = try Conversation.fetchOne(db, key: convID) else { return }
+            conv.sendSeq = max(conv.sendSeq, seq)
+            conv.sendChain = nextChain
+            try conv.save(db)
+            var item = OutboxItem(
+                messageID: messageID, conv: convID, attempts: 0, nextRetryAt: 0,
+                lastError: nil, envelopeData: envelopeData
+            )
+            try item.save(db)
         }
     }
 
@@ -287,11 +477,317 @@ final class ChatStore: ObservableObject {
 
     // MARK: Messages
 
+    /// The announcement row that carries `blobID`, if it has landed.
+    func attachmentMessage(blobID: String) -> Message? {
+        (try? database.dbWriter.read { db in
+            try Message.filter(Column("attachmentJSON") != nil).fetchAll(db).first { $0.attachmentMeta?.blobID == blobID }
+        }) ?? nil
+    }
+
+    /// All rows for one conversation, oldest first, read straight from the
+    /// database (used as a fallback when the live observation hasn't emitted).
+    func messages(in convID: String) -> [Message] {
+        (try? database.dbWriter.read { db in
+            try Message.filter { $0.conv == convID }
+                .order { [$0.ts.asc, $0.seq.asc] }
+                .fetchAll(db)
+        }) ?? []
+    }
+
+    func message(id: String) -> Message? {
+        try? database.dbWriter.read { db in
+            try Message.fetchOne(db, key: id)
+        }
+    }
+
+    func messageState(messageID: String) -> String? {
+        try? database.dbWriter.read { db in
+            try Message.fetchOne(db, key: messageID)?.state
+        }
+    }
+
     func markMessageState(messageID: String, state: MessageDeliveryState) {
         _ = try? database.dbWriter.write { db in
             guard var message = try Message.fetchOne(db, key: messageID) else { return }
             message.state = state.rawValue
             try message.save(db)
+        }
+    }
+
+    /// Apply one receipt state to many messages at once. Receipts describe
+    /// OUR outgoing messages only, and never move a `.read` back to
+    /// `.delivered` (two receipts racing over different paths).
+    func markMessageStates(messageIDs: [String], state: MessageDeliveryState) {
+        guard !messageIDs.isEmpty else { return }
+        _ = try? database.dbWriter.write { db in
+            for id in messageIDs {
+                if var message = try Message.fetchOne(db, key: id), message.direction == "out",
+                   message.state != MessageDeliveryState.read.rawValue {
+                    message.state = state.rawValue
+                    try message.save(db)
+                }
+            }
+        }
+    }
+
+    /// The contact behind a thread moved to a new identity (identity handoff,
+    /// PLAN §2). Contacts are keyed by routing ID — which IS the fingerprint —
+    /// so the row is replaced, the thread re-linked, and the pairwise ratchet
+    /// restarted: the new device derives a different session and numbers its
+    /// messages from 1 again. History stays.
+    func applyIdentityHandoff(from oldRoutingID: String, to successor: IdentityPublicBundle) {
+        guard let newRoutingID = successor.fingerprint?.hexString, newRoutingID != oldRoutingID else { return }
+        _ = try? database.dbWriter.write { db in
+            guard let old = try Contact.fetchOne(db, key: oldRoutingID) else { return }
+            var moved = Contact(
+                routingID: newRoutingID,
+                bundle: successor.base64,
+                alias: old.alias,
+                relayURL: old.relayURL,
+                endpointsJSON: "[]", // the new device publishes its own
+                tailscaleInvite: old.tailscaleInvite,
+                isBlocked: old.isBlocked,
+                addedAt: old.addedAt,
+                customAlias: old.customAlias,
+                capsJSON: old.capsJSON,
+                verifiedAt: 0 // a new key has not been verified in person
+            )
+            try old.delete(db)
+            try moved.save(db)
+            let convs = try Conversation.filter { $0.peerRoutingID == oldRoutingID }.fetchAll(db)
+            for var conv in convs {
+                conv.peerRoutingID = newRoutingID
+                conv.recvSeqWatermark = 0
+                conv.recvChain = nil
+                conv.sendSeq = 0
+                conv.sendChain = nil
+                try conv.save(db)
+                // Envelopes sealed for the old session can never be opened.
+                _ = try OutboxItem.filter { $0.conv == conv.id }.deleteAll(db)
+                _ = try GapChain.filter { $0.conv == conv.id }.deleteAll(db)
+            }
+        }
+    }
+
+    /// Flip every still-unread incoming message of the thread to `.read` and
+    /// return their ids — exactly the set a (single, batched) read receipt
+    /// covers, and never the same id twice.
+    func markIncomingRead(convID: String) -> [String] {
+        (try? database.dbWriter.write { db -> [String] in
+            let unread = try Message
+                .filter { $0.conv == convID && $0.direction == "in" && $0.state == MessageDeliveryState.delivered.rawValue }
+                .fetchAll(db)
+            for var message in unread {
+                message.state = MessageDeliveryState.read.rawValue
+                try message.save(db)
+            }
+            return unread.map(\.id)
+        }) ?? []
+    }
+
+    /// A sequence position the peer sent but this device gave up decrypting:
+    /// a local divider row, so the gap is visible instead of silent.
+    func appendGap(convID: String, seq: Int, ts: Double) {
+        _ = try? database.dbWriter.write { db in
+            guard var conv = try Conversation.fetchOne(db, key: convID) else { return }
+            var gap = Message(
+                id: "gap-\(convID)-\(seq)",
+                conv: convID,
+                senderRoutingID: conv.peerRoutingID,
+                seq: seq,
+                ts: ts,
+                kind: .gap,
+                text: nil,
+                attachmentJSON: nil,
+                callJSON: nil,
+                direction: "in",
+                state: "delivered",
+                receivedAt: Date().timeIntervalSince1970
+            )
+            try gap.save(db)
+        }
+    }
+
+    /// A local notice line (no wire form of its own).
+    func appendSystem(convID: String, id: String, text: String, incoming: Bool, ts: Double) {
+        _ = try? database.dbWriter.write { db in
+            guard var conv = try Conversation.fetchOne(db, key: convID) else { return }
+            conv.lastMessageAt = max(conv.lastMessageAt, ts / 1000)
+            try conv.save(db)
+            var notice = Message(
+                id: id,
+                conv: convID,
+                senderRoutingID: "",
+                seq: 0,
+                ts: ts,
+                kind: .system,
+                text: text,
+                attachmentJSON: nil,
+                callJSON: nil,
+                direction: incoming ? "in" : "out",
+                state: "delivered",
+                receivedAt: Date().timeIntervalSince1970
+            )
+            try notice.save(db)
+        }
+    }
+
+    /// The sender replaced a message's text.
+    func applyEdit(messageID: String, newText: String, editedAt: Double) {
+        _ = try? database.dbWriter.write { db in
+            guard var message = try Message.fetchOne(db, key: messageID), message.kind == .text else { return }
+            message.text = newText
+            message.editedAt = editedAt
+            try message.save(db)
+        }
+    }
+
+    /// The sender withdrew a message for everyone: a tombstone keeps the seq
+    /// and the position in the thread, the content goes.
+    func applyRemoteDelete(messageID: String, at date: Double) {
+        _ = try? database.dbWriter.write { db in
+            guard var message = try Message.fetchOne(db, key: messageID) else { return }
+            guard message.deletedAt == nil else { return }
+            message.deletedAt = date
+            message.text = nil
+            message.attachmentJSON = nil
+            try message.save(db)
+            _ = try Reaction.filter { $0.messageID == messageID }.deleteAll(db)
+        }
+    }
+
+    /// Delete every message of a thread for this device only. The
+    /// conversation row, its contact and — crucially — the ratchet state
+    /// stay: a reset ratchet would make the peer's next messages look like
+    /// replays and get dropped.
+    func clearMessages(convID: String) {
+        _ = try? database.dbWriter.write { db in
+            _ = try Message.filter { $0.conv == convID }.deleteAll(db)
+            _ = try Reaction.filter(sql: "messageID IN (SELECT id FROM message WHERE conv = ?)", arguments: [convID]).deleteAll(db)
+            _ = try OutboxItem.filter { $0.conv == convID }.deleteAll(db)
+            if var conv = try Conversation.fetchOne(db, key: convID) {
+                conv.lastMessageAt = 0
+                conv.unreadCount = 0
+                try conv.save(db)
+            }
+        }
+    }
+
+    /// Delete for this device only (the peer's copy is untouched).
+    func deleteMessageLocally(id: String) {
+        _ = try? database.dbWriter.write { db in
+            _ = try Message.filter { $0.id == id }.deleteAll(db)
+            _ = try Reaction.filter { $0.messageID == id }.deleteAll(db)
+            _ = try OutboxItem.filter { $0.messageID == id }.deleteAll(db)
+        }
+    }
+
+    /// Remove one local call-log row and keep the conversation's ordering
+    /// timestamp consistent with whatever message is now the latest.
+    func deleteCallLog(id: String) {
+        _ = try? database.dbWriter.write { db in
+            guard let entry = try Message.fetchOne(db, key: id) else { return }
+            try entry.delete(db)
+            guard var conv = try Conversation.fetchOne(db, key: entry.conv) else { return }
+            let latest = try Message.filter { $0.conv == entry.conv }
+                .order(Column("ts").desc)
+                .fetchOne(db)
+            conv.lastMessageAt = latest.map { $0.ts / 1000 } ?? 0
+            try conv.save(db)
+        }
+    }
+
+    /// Remove every message whose disappearing timer ran out.
+    @discardableResult
+    func purgeExpired(now: Double = Date().timeIntervalSince1970) -> Int {
+        (try? database.dbWriter.write { db -> Int in
+            let expired = try Message.filter { $0.expiresAt != nil && $0.expiresAt <= now }.fetchAll(db)
+            guard !expired.isEmpty else { return 0 }
+            for message in expired {
+                _ = try Reaction.filter { $0.messageID == message.id }.deleteAll(db)
+                try message.delete(db)
+            }
+            return expired.count
+        }) ?? 0
+    }
+
+    // MARK: Reactions
+
+    func setReaction(messageID: String, senderRoutingID: String, emoji: String, ts: Double) {
+        _ = try? database.dbWriter.write { db in
+            guard try Message.fetchOne(db, key: messageID) != nil else { return }
+            if emoji.isEmpty {
+                _ = try Reaction
+                    .filter { $0.messageID == messageID && $0.senderRoutingID == senderRoutingID }
+                    .deleteAll(db)
+            } else {
+                var reaction = Reaction(messageID: messageID, senderRoutingID: senderRoutingID, emoji: emoji, ts: ts)
+                try reaction.save(db)
+            }
+        }
+    }
+
+    // MARK: Gap stash (PLAN-v5 §6.3)
+
+    /// Persist chain keys for skipped seqs so a relaunch still decrypts a late
+    /// message inside the gap (the ratchet cannot run backward).
+    func saveGapChains(convID: String, chains: [Int: Data]) {
+        guard !chains.isEmpty else { return }
+        _ = try? database.dbWriter.write { db in
+            for (seq, chain) in chains {
+                var row = GapChain(conv: convID, seq: seq, chain: chain)
+                try row.save(db)
+            }
+        }
+    }
+
+    func loadGapChains(convID: String) -> [Int: Data] {
+        var out: [Int: Data] = [:]
+        guard let rows = try? database.dbWriter.read({ db in
+            try GapChain.filter { $0.conv == convID }.fetchAll(db)
+        }) else { return out }
+        for row in rows { out[row.seq] = row.chain }
+        return out
+    }
+
+    func removeGapChain(convID: String, seq: Int) {
+        _ = try? database.dbWriter.write { db in
+            _ = try GapChain.filter { $0.conv == convID && $0.seq == seq }.deleteAll(db)
+        }
+    }
+
+    // MARK: Conversation preferences
+
+    func setPinned(convID: String, pinned: Bool) {
+        _ = try? database.dbWriter.write { db in
+            guard var conv = try Conversation.fetchOne(db, key: convID) else { return }
+            conv.isPinned = pinned
+            try conv.save(db)
+        }
+    }
+
+    /// Mute until `until` (Unix seconds); 0 unmutes.
+    func setMuted(convID: String, until: Double) {
+        _ = try? database.dbWriter.write { db in
+            guard var conv = try Conversation.fetchOne(db, key: convID) else { return }
+            conv.mutedUntil = until
+            try conv.save(db)
+        }
+    }
+
+    func setDraft(convID: String, draft: String?) {
+        _ = try? database.dbWriter.write { db in
+            guard var conv = try Conversation.fetchOne(db, key: convID) else { return }
+            conv.draft = (draft?.isEmpty ?? true) ? nil : draft
+            try conv.save(db)
+        }
+    }
+
+    func setDisappearSeconds(convID: String, seconds: Int) {
+        _ = try? database.dbWriter.write { db in
+            guard var conv = try Conversation.fetchOne(db, key: convID) else { return }
+            conv.disappearSeconds = max(0, seconds)
+            try conv.save(db)
         }
     }
 

@@ -13,14 +13,19 @@ import Foundation
 /// the same pin-don't-trust model as SPKI-pinned TLS.
 public struct CallSignal: Codable, Sendable, Equatable {
     /// What this signal does. Each call is a short state machine driven
-    /// entirely by these.
-    public enum Kind: String, Codable, Sendable {
+    /// entirely by these. Unknown kinds decode to `.unknown` (lenient, like
+    /// `EnvelopeType`): a newer peer's signal must not make the whole
+    /// envelope undecodable for an older build.
+    public enum Kind: Sendable, Hashable {
         /// Caller → callee: SDP offer (ICE gathering complete, non-trickle v1).
         case offer
         /// Callee → caller: SDP answer, sent when the callee accepts.
         case answer
-        /// Either side: extra ICE candidate (reserved for trickle upgrades;
-        /// v1 offers/answers already carry complete candidates).
+        /// Callee → caller: the callee's device is ringing — the offer landed
+        /// and the call is being rung here. Lets the caller show "Ringing…"
+        /// and play the ringback tone, and tells them the device is reachable.
+        case ringing
+        /// Either side: extra ICE candidate (trickle ICE).
         case ice
         /// Either side: the call is over (hang up, ring timeout, cancel).
         case hangup
@@ -28,6 +33,34 @@ public struct CallSignal: Codable, Sendable, Equatable {
         case reject
         /// Callee → caller: declined because another call is active.
         case busy
+        /// A kind this build does not know.
+        case unknown(String)
+
+        public var rawValue: String {
+            switch self {
+            case .offer: return "offer"
+            case .answer: return "answer"
+            case .ringing: return "ringing"
+            case .ice: return "ice"
+            case .hangup: return "hangup"
+            case .reject: return "reject"
+            case .busy: return "busy"
+            case let .unknown(raw): return raw
+            }
+        }
+
+        public init(rawValue: String) {
+            switch rawValue {
+            case "offer": self = .offer
+            case "answer": self = .answer
+            case "ringing": self = .ringing
+            case "ice": self = .ice
+            case "hangup": self = .hangup
+            case "reject": self = .reject
+            case "busy": self = .busy
+            default: self = .unknown(rawValue)
+            }
+        }
     }
 
     /// Media offered/accepted. Audio is always on; `video` says whether the
@@ -87,13 +120,18 @@ public struct CallSignal: Codable, Sendable, Equatable {
 
     /// First DTLS fingerprint (`a=fingerprint:<alg> <hex>`) in an SDP blob,
     /// hex without the algorithm prefix — the value carried in `dtls`.
+    ///
+    /// Lines are trimmed with `.whitespacesAndNewlines` — real WebRTC SDPs
+    /// use CRLF line endings, and trimming only `.whitespaces` left a
+    /// trailing `\r` on the hex, failing every genuine offer's fingerprint
+    /// match.
     public static func dtlsFingerprint(inSDP sdp: String) -> String? {
-        for line in sdp.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+        for line in sdp.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmed.hasPrefix("a=fingerprint:") else { continue }
             var parts = trimmed.dropFirst("a=fingerprint:".count).split(separator: " ", maxSplits: 1)
             guard parts.count == 2 else { continue }
-            return parts.removeLast().trimmingCharacters(in: .whitespaces).uppercased()
+            return parts.removeLast().trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         }
         return nil
     }
@@ -102,14 +140,14 @@ public struct CallSignal: Codable, Sendable, Equatable {
     /// (case-insensitive). An SDP with no fingerprint fails — no fingerprint
     /// means no DTLS, which is never acceptable on this transport.
     public static func sdpMatchesFingerprint(_ sdp: String, expected: String) -> Bool {
-        let want = expected.trimmingCharacters(in: .whitespaces).uppercased()
+        let want = expected.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         var found = false
-        for line in sdp.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+        for line in sdp.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmed.hasPrefix("a=fingerprint:") else { continue }
             guard let hex = trimmed.dropFirst("a=fingerprint:".count)
                 .split(separator: " ", maxSplits: 1).last,
-                hex.trimmingCharacters(in: .whitespaces).uppercased() == want else {
+                hex.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == want else {
                 return false
             }
             found = true
@@ -117,6 +155,19 @@ public struct CallSignal: Codable, Sendable, Equatable {
         return found
     }
 }
+
+extension CallSignal.Kind: Codable {
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
 
 // MARK: - Seal / open helpers
 

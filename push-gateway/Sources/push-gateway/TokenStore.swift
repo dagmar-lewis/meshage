@@ -17,7 +17,7 @@ struct DeviceRegistration: Codable, Sendable, Equatable {
 ///
 /// The file is a single JSON document (atomic temp-file + rename on write) —
 /// small, inspectable, no ORM. Tokens are pruned when APNs reports them
-/// unregistered (PLAN §8).
+/// unregistered (PLAN §8) and by the periodic stale sweep (PLAN-v5 §5.5).
 actor TokenStore {
     private let file: URL
     private var registrations: [String: DeviceRegistration] = [:]
@@ -80,6 +80,22 @@ actor TokenStore {
         loadIfNeeded()
         guard registrations.removeValue(forKey: routingID) != nil else { return }
         try persist()
+    }
+
+    /// Stale-token sweep (PLAN-v5 §5.5): remove every identity whose
+    /// `lastSeen` is before `cutoff`. `lastSeen` is per-identity — the app
+    /// re-registers all its tokens together, so identities are pruned whole.
+    /// Returns the number of identities pruned.
+    @discardableResult
+    func pruneStale(olderThan cutoff: Date) throws -> Int {
+        loadIfNeeded()
+        let stale = registrations.filter { $0.value.lastSeen < cutoff }.map(\.key)
+        guard !stale.isEmpty else { return 0 }
+        for routingID in stale {
+            registrations.removeValue(forKey: routingID)
+        }
+        try persist()
+        return stale.count
     }
 
     /// Every identity with at least one token (observability/tests).

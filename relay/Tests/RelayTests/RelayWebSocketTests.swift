@@ -17,7 +17,7 @@ final class RelayWebSocketTests: XCTestCase {
     override func setUp() async throws {
         dataDir = TestSupport.tempDir()
         // Ephemeral port on loopback, so the test server is never exposed.
-        services = TestSupport.makeServices(dataDir: dataDir) { config in
+        services = try TestSupport.makeServices(dataDir: dataDir) { config in
             config.hostname = "127.0.0.1"
             config.port = 0
         }

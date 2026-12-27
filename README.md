@@ -2,39 +2,69 @@
 
 End-to-end encrypted P2P messaging for iOS, network-agnostic by design: direct
 device-to-device over Tailscale, NetBird, plain WireGuard, or the same Wi-Fi —
-with a self-hostable relay layer (Docker) for offline delivery, groups, and
-unreachable peers.
+with a self-hostable relay layer (Docker) for offline delivery and unreachable
+peers.
 
 > **meshage** is a working title — rename freely before anything user-facing exists.
 
-- **Full plan:** [PLAN.md](PLAN.md) (v4 — architecture, transport options, milestones, App Store compliance)
-- **Status:** M1–M3 codebase implemented (app + relay + push gateway + deploy + docs); M6 (1:1 voice/video calls) implemented, pending two-device verification; M0 device spike and M4/M5 hardening remain
-- **Layout & build:** see below; **self-hosting:** [docs/self-host-guide.md](docs/self-host-guide.md)
+- **Plan:** [PLAN.md](PLAN.md) (architecture, transport options, milestones,
+  App Store compliance) and [PLAN-v5.md](PLAN-v5.md) (delivery contract, relay
+  hardening, push previews).
+- **Docs:** [protocol spec](docs/protocol-spec.md) · [threat model](docs/threat-model.md) ·
+  [self-host guide](docs/self-host-guide.md) · [network modes](docs/network-modes.md) ·
+  [load testing](docs/load-testing.md)
+
+## What is implemented
+
+- **Client (`app/`)**: 1:1 E2E text and attachments; replies, reactions, edit,
+  delete, disappearing-message timers; message requests for unknown senders;
+  contact verification via safety numbers; delivery/read receipts; sealed push
+  previews via the Notification Service Extension; direct-path attachments and
+  relay blobs with random per-attachment keys; cross-relay routing; relay
+  identity pinning and proof of work; CallKit/WebRTC 1:1 calls with a dedicated
+  Calls tab (day-grouped local history, tap-to-call-back, message/delete
+  actions, contact picker for starting calls); four local-only themes
+  (Ledger, Porcelain, Clay, Nocturne) with automatic light/dark palettes and
+  theme-aware chat backgrounds (procedural pattern, solid, or on-device photo
+  with blur/dim) in Settings → Appearance; contact profiles (tap the name in
+  a chat or a contact in Contacts) with bio, quick actions, safety controls,
+  and shared media/files/voice galleries showing sent and received items;
+  per-chat settings available from the profile (mute durations, pin,
+  disappearing messages, theme/wallpaper, rename, clear local history).
+- **Relay (`relay/` + `RelayCore/`)**: SQLite storage, cursor-paginated fetch,
+  recipient blocklist, operator bans (temporary and shadow), byte/per-sender
+  quotas, allowlist + unknown-sender request gate, `relayStatus` delivery
+  states, `relayBatch`, push preferences, signed abuse reports, content-bound
+  blob uploads (authenticated downloads, resumable uploads, per-blob TTL,
+  one-shot, recipient ack), hosted signed contact cards, relay identity
+  rotation with signed handoff, drain/runtime settings, per-identity quota
+  overrides, scoped admin tokens + audit log, signed HTTP fallback API
+  (`/api/send|inbox|ack|status`), online backup/restore CLI, Prometheus
+  metrics + Grafana dashboard/alerts, signed challenges + optional PoW,
+  adaptive load shedding, and load-testing tooling (`loadgen`; see
+  [docs/load-testing.md](docs/load-testing.md)).
 
 ## Repo layout
 
 | Path | What | Build |
 |---|---|---|
-| `app/` | SwiftUI iOS app (Secure Enclave identity, contact cards, endpoint dialer, GRDB, Bonjour LAN mode, relay client, CallKit voice/video calls over WebRTC) | `cd app && xcodegen generate && xcodebuild -project Meshage.xcodeproj -scheme Meshage build` |
-| `MeshCore/` | SPM package: envelope codec, P-256+HPKE crypto, pairwise sessions (hash ratchet), contact cards, endpoint dialer — shared by everything | `cd MeshCore && swift test` |
-| `relay/` | Vapor relay — the ONE Docker image (default + self-host): inboxes, blob store, signed registration, quotas, TTL | `cd relay && swift test`; image: `docker build -f relay/Dockerfile .` from repo root |
-| `push-gateway/` | Vapor APNs gateway (Docker, next to default relay): content-free pushes, token registry | `cd push-gateway && swift test`; image: `docker build -f push-gateway/Dockerfile .` from repo root |
+| `app/` | SwiftUI iOS app (Secure Enclave identity, contact cards, endpoint dialer, GRDB, Bonjour LAN mode, relay client, notifications + NSE, calls) | `cd app && xcodegen generate && xcodebuild -project Meshage.xcodeproj -scheme Meshage build` |
+| `MeshCore/` | SPM package: envelope codec, P-256+HPKE crypto, pairwise hash-ratchet sessions (with optional header-bound bodies), push preview + relay handshake/frame codecs, proof of work, contact cards, dialer | `cd MeshCore && swift test` |
+| `RelayCore/` | SPM package: shared relay core — SQLite stores (inbox, blobs, registrations, blocklist), WebSocket hub, config, relay identity, metrics | `cd RelayCore && swift test` |
+| `relay/` | Vapor relay — the ONE Docker image (default + self-host): inboxes, blob store, signed registration, quotas, TTL, admin; also the `loadgen` executable | `cd relay && swift test`; image: `docker build -f relay/Dockerfile .` from repo root |
+| `push-gateway/` | Vapor APNs gateway (Docker, next to default relay): token registry, alert/VoIP pushes, opaque sealed preview forwarding | `cd push-gateway && swift test`; image: `docker build -f push-gateway/Dockerfile .` from repo root |
 | `deploy/` | docker-compose (relay + push gateway + Caddy + coturn STUN/TURN), Caddyfile, Tailscale Funnel script, env template | `docker compose -f deploy/docker-compose.yml up -d --build` (from repo root) |
-| `docs/` | Protocol spec, threat model, self-host guide, network-modes guide | — |
+| `docs/` | Protocol spec, threat model, self-host guide, network-modes guide, load-testing guide | — |
 
 ## Protocol in one paragraph
 
 Identity = P-256 keypair in the Secure Enclave; the signing key pairs into a
 self-signed TLS cert whose SPKI hash is the identity fingerprint peers pin
-(hostname-independent). Messages are HPKE/ratchet-encrypted JSON envelopes
-(`MeshCore`), signed by the sender key, ordered per conversation by per-sender
-sequence numbers. Relays see only recipient fingerprint, message ID, size,
-timestamps. Details: [docs/protocol-spec.md](docs/protocol-spec.md).
-
-## Milestones
-
-M0 transport spike → M1 1:1 E2E chat → M2 relay → M3 push → M4 groups → M5 harden & ship.
-Details and exit criteria in [PLAN.md](PLAN.md) §10. Current state: M1–M3 scope is
-implemented and unit-tested end to end (`swift test` in each package); the M0
-*Tailscale device spike* still needs two real devices (PLAN §10), and M4/M5
-(groups, attachment polish, App Store pass) are not started.
+(hostname-independent). Messages are signed JSON envelopes (`MeshCore`) sealed
+in pairwise hash-ratchet sessions (optionally header-bound), ordered per
+conversation by per-sender sequence numbers. Relays see only routing metadata
+and opaque ciphertext; they sign their handshake challenge for client pinning
+and can demand proof of work. Attachments are encrypted with random
+per-attachment keys; push previews are sealed to the recipient and opened by
+the Notification Service Extension. Details:
+[docs/protocol-spec.md](docs/protocol-spec.md).

@@ -8,6 +8,11 @@ options:
 packages:
   MeshCore:
     path: ../MeshCore
+  # Transport-free relay core (hub, SQLite stores, limits). The app never
+  # links it at runtime — its tests run a real relay hub in-process so the
+  # delivery contract is exercised end to end without sockets.
+  RelayCore:
+    path: ../RelayCore
   GRDB:
     url: https://github.com/groue/GRDB.swift
     from: 7.0.0
@@ -23,19 +28,32 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+      # Shared with the Notification Service Extension (same files compile
+      # into both targets): the preview-key store and the preview opener.
+      - path: NSE/PreviewStore.swift
+      - path: NSE/PreviewUnlocker.swift
     dependencies:
       - package: MeshCore
       - package: GRDB
       - package: WebRTC
+      - target: MeshageNSE
     info:
       path: Support/Info.plist
       properties:
         CFBundleDisplayName: Meshage
+        MeshageKeychainGroup: "$(AppIdentifierPrefix)app.meshage.shared"
+        MeshageAppGroup: group.app.meshage
         CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "1"
+        CFBundleVersion: "5"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # iPad: all four, so split-view and Stage Manager get a proper layout.
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         ITSAppUsesNonExemptEncryption: false
@@ -56,15 +74,84 @@ targets:
           - remote-notification
           - voip
           - audio
+    entitlements:
+      path: Support/Meshage.entitlements
+      properties:
+        keychain-access-groups:
+          - "$(AppIdentifierPrefix)app.meshage.shared"
+        com.apple.security.application-groups:
+          - group.app.meshage
+        # Push Notifications: the APNs device token (alert pushes) and the
+        # PushKit VoIP token (call ringing while the app is backgrounded or
+        # killed) are both gated on this entitlement. Automatic signing pairs
+        # it with the provisioning profile (development here; Xcode swaps in
+        # production for a distribution profile).
+        aps-environment: development
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.meshage
         SWIFT_VERSION: "5.0"
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
-        DEVELOPMENT_TEAM: ""
+        # The project file is generated (and gitignored): the team has to live
+        # here or a regeneration drops it. Change this one value per target
+        # (or all three at once) to sign with a different team.
+        DEVELOPMENT_TEAM: 93NWY94FP5
         ENABLE_USER_SCRIPT_SANDBOXING: YES
         OTHER_LDFLAGS: "-ObjC"
+
+  # Notification Service Extension (PLAN-v5 §6.4): opens the sender's sealed
+  # preview (Envelope.push) and rewrites the alert. Links only MeshCore — no
+  # database, no ratchet, no app code.
+  MeshageNSE:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: NSE
+    dependencies:
+      - package: MeshCore
+    info:
+      path: NSE/Info.plist
+      properties:
+        CFBundleDisplayName: Meshage
+        MeshageKeychainGroup: "$(AppIdentifierPrefix)app.meshage.shared"
+        MeshageAppGroup: group.app.meshage
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).NotificationService"
+    entitlements:
+      path: Support/MeshageNSE.entitlements
+      properties:
+        keychain-access-groups:
+          - "$(AppIdentifierPrefix)app.meshage.shared"
+        com.apple.security.application-groups:
+          - group.app.meshage
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.meshage.nse
+        SWIFT_VERSION: "5.0"
+        # Same families as the app: an extension embedded in a universal app
+        # must declare the device families it ships on.
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        # Must match the app's team: the extension is embedded in the app
+        # bundle and shares its App Group / Keychain access group.
+        DEVELOPMENT_TEAM: 93NWY94FP5
+
+  MeshageTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: Meshage
+      - package: MeshCore
+      - package: RelayCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.meshage.tests
+        GENERATE_INFOPLIST_FILE: YES
+        DEVELOPMENT_TEAM: 93NWY94FP5
 
 schemes:
   Meshage:
@@ -73,3 +160,8 @@ schemes:
         Meshage: all
     run:
       config: Debug
+    test:
+      config: Debug
+      gatherCoverageData: false
+      targets:
+        - MeshageTests

@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MeshCore
+import OSLog
 import WebRTC
 
 /// The call state machine (M6): outgoing offer → ring → connect → active,
@@ -67,6 +68,12 @@ final class CallService: ObservableObject {
         var callKitUUID: UUID?
         /// True between the push-wake placeholder ring and the offer landing.
         var isPlaceholderIncoming = false
+        /// Outgoing only: the callee's device confirmed it is ringing
+        /// (`CallSignal.Kind.ringing`) — the far end is reachable.
+        var peerRinging = false
+        /// When this call state began (for the "still waiting for the device"
+        /// hint on outgoing calls).
+        var startedAt = Date()
 
         /// The UUID CallKit knows this call by.
         var systemCallUUID: UUID {
@@ -86,13 +93,15 @@ final class CallService: ObservableObject {
     }
 
     @Published private(set) var currentCall: CallInfo?
+    /// Speakerphone override for the live call (see `setSpeaker`).
+    @Published private(set) var isSpeakerOn = false
     /// Remote/local video tracks surfaced for `CallView` (nil until connected
     /// / capture started).
     @Published private(set) var remoteVideoTrack: RTCVideoTrackProxy?
     @Published private(set) var localVideoTrack: RTCVideoTrackProxy?
 
     let store: ChatStore
-    let identity: IdentityManager
+    let identity: any IdentityProviding
     private weak var messages: MessageService?
     private let callKit: CallKitProvider
 
@@ -104,7 +113,7 @@ final class CallService: ObservableObject {
     /// remember the callID we were told about (best-effort, content-free).
     private(set) var pushedCallID: String?
 
-    init(store: ChatStore, identity: IdentityManager, messages: MessageService) {
+    init(store: ChatStore, identity: any IdentityProviding, messages: MessageService) {
         self.store = store
         self.identity = identity
         self.messages = messages
@@ -135,9 +144,16 @@ final class CallService: ObservableObject {
             isSendingVideo: video,
             callKitUUID: UUID(uuidString: callID)
         )
+        let timeoutCallID = callID
         ringTimeout = Task { [weak self] in
             try? await Task.sleep(for: .seconds(45))
-            self?.endCallLocally(reason: .unavailable)
+            // `sleep` throws when this task is cancelled — and cancelling the
+            // timer is exactly what the answer/reject/hang-up paths do. A
+            // cancelled timer must not fire: without these guards, cancelling
+            // on answer woke this task immediately and ended the call the
+            // instant the callee picked up.
+            guard let self, !Task.isCancelled, self.currentCall?.id == timeoutCallID else { return }
+            self.endCallLocally(reason: .unavailable)
         }
 
         // CallKit start (system "Calling…" screen + audio session plumbing).
@@ -181,6 +197,9 @@ final class CallService: ObservableObject {
             return
         }
         pendingOfferSend = nil
+        // Ringback: the caller hears the far end ringing until the answer (or
+        // reject / timeout) — CallKit has no ringback tone of its own.
+        RingbackTone.shared.start()
         await sendSignal(CallSignal(
             callID: callID,
             kind: .offer,
@@ -200,6 +219,10 @@ final class CallService: ObservableObject {
             await handleOffer(signal, senderBundle: senderBundle, senderRoutingID: senderRoutingID)
         case .answer:
             await handleAnswer(signal, senderBundle: senderBundle)
+        case .ringing:
+            handlePeerRinging(callID: signal.callID)
+        case .unknown:
+            break
         case .ice:
             handleRemoteCandidate(signal)
         case .hangup:
@@ -231,9 +254,11 @@ final class CallService: ObservableObject {
         )
         remoteVideoTrack = nil
         localVideoTrack = nil
+        let placeholderID = callID
         ringTimeout = Task { [weak self] in
             try? await Task.sleep(for: .seconds(45))
-            self?.timeoutPlaceholder()
+            guard let self, !Task.isCancelled, self.currentCall?.id == placeholderID else { return }
+            self.timeoutPlaceholder()
         }
         callKit.reportIncomingCall(uuid: UUID(uuidString: callID) ?? UUID(), alias: "Meshage", video: false)
     }
@@ -249,17 +274,43 @@ final class CallService: ObservableObject {
     private func handleOffer(_ signal: CallSignal, senderBundle: IdentityPublicBundle, senderRoutingID: String) async {
         // Duplicate offer (direct + relay race).
         guard currentCall == nil || currentCall?.isPlaceholderIncoming == true else {
-            if currentCall?.id == signal.callID { return }
+            if currentCall?.id == signal.callID {
+                // Re-offer for the call that is already ringing: re-confirm so
+                // a lost "ringing" ack still reaches the caller.
+                if currentCall?.phase == .incoming {
+                    await sendSignal(ringingSignal(for: signal), to: senderBundle)
+                }
+                return
+            }
             await sendSignal(CallSignal(callID: signal.callID, kind: .busy, media: .init(video: false), ts: nowMs()), to: senderBundle)
             return
         }
         guard !signal.isStaleOffer(nowMs: nowMs()) else {
-            print("meshage-call: stale offer dropped (logged as missed)")
+            // Stale offer (sat in the relay inbox while we were offline):
+            // never ring, but the timeline records the missed call so it is
+            // not silent (M6 staleness rule, PLAN-v5).
+            Logger(subsystem: "app.meshage", category: "call")
+                .error("stale offer dropped (logged as missed)")
+            if let conv = store.conversation(peerRoutingID: senderRoutingID) {
+                let info = CallInfo(
+                    id: signal.callID,
+                    peerRoutingID: senderRoutingID,
+                    peerAlias: store.contact(routingID: senderRoutingID)?.alias ?? "Unknown",
+                    convID: conv.id,
+                    isOutgoing: false,
+                    video: signal.media.video,
+                    phase: .ended,
+                    connectedAt: nil,
+                    isSendingVideo: false
+                )
+                writeCallLog(info: info, state: .missed, durationMs: 0)
+            }
             return
         }
         guard let sdp = signal.sdp else { return }
         guard CallSignal.sdpMatchesFingerprint(sdp, expected: signal.dtls ?? "") else {
-            print("meshage-call: SECURITY — offer SDP fingerprint missing/mismatched")
+            Logger(subsystem: "app.meshage", category: "call")
+                .error("SECURITY — offer SDP DTLS fingerprint missing/mismatched — dropped")
             return
         }
 
@@ -297,10 +348,20 @@ final class CallService: ObservableObject {
             callKit.reportIncomingCall(uuid: UUID(uuidString: signal.callID) ?? UUID(), alias: alias, video: signal.media.video)
         }
         pendingIncoming = (signal, senderBundle, senderRoutingID)
+        let incomingID = signal.callID
         ringTimeout = Task { [weak self] in
             try? await Task.sleep(for: .seconds(45))
-            self?.timeoutIncoming()
+            guard let self, !Task.isCancelled, self.currentCall?.id == incomingID else { return }
+            self.timeoutIncoming()
         }
+        // Tell the caller the device is ringing (reachability + "Ringing…"
+        // instead of "Calling…"). Loss is harmless: the caller's timeout and
+        // the status hint still work without it.
+        await sendSignal(ringingSignal(for: signal), to: senderBundle)
+    }
+
+    private func ringingSignal(for offer: CallSignal) -> CallSignal {
+        CallSignal(callID: offer.callID, kind: .ringing, media: .init(video: offer.media.video), ts: nowMs())
     }
 
     /// User answered (CallKit action or in-app UI).
@@ -391,8 +452,17 @@ final class CallService: ObservableObject {
             endCallLocally(reason: .failed("DTLS fingerprint mismatch"))
             return
         }
+        RingbackTone.shared.stop()
         currentCall?.phase = .connecting
         media.applyRemoteAnswer(remoteSDP: sdp)
+    }
+
+    /// The callee's device says it is ringing: the offer landed and CallKit
+    /// is ringing over there. Flips the caller's status from "Calling…" to
+    /// "Ringing…" — the reachability signal the caller was missing.
+    private func handlePeerRinging(callID: String) {
+        guard let info = currentCall, info.id == callID, info.isOutgoing, info.phase == .ringing else { return }
+        currentCall?.peerRinging = true
     }
 
     private func handleRemoteCandidate(_ signal: CallSignal) {
@@ -411,8 +481,8 @@ final class CallService: ObservableObject {
         guard let info = currentCall, info.id == callID else { return }
         ringTimeout?.cancel()
         switch info.phase {
-        case .ringing:
-            // Caller cancelled before we answered.
+        case .ringing, .incoming:
+            // Peer cancelled / hung up before the call was answered.
             writeCallLog(info: info, state: .missed, durationMs: 0)
         case .offering:
             writeCallLog(info: info, state: .unavailable, durationMs: 0)
@@ -478,7 +548,7 @@ final class CallService: ObservableObject {
         case .deniedPermissions:
             writeCallLog(info: info, state: .failed, durationMs: 0)
         case let .failed(detail):
-            print("meshage-call: call failed: \(detail)")
+            Logger(subsystem: "app.meshage", category: "call").error("call failed: \(detail, privacy: .public)")
             writeCallLog(info: info, state: .failed, durationMs: 0)
         default:
             writeCallLog(info: info, state: .failed, durationMs: 0)
@@ -504,6 +574,12 @@ final class CallService: ObservableObject {
 
     func flipCamera() {
         mediaSession?.switchCamera()
+    }
+
+    /// Speakerphone on/off: a manual audio-route override on the live session.
+    func setSpeaker(_ on: Bool) {
+        isSpeakerOn = on
+        mediaSession?.setSpeaker(on)
     }
 
     // MARK: Media callbacks
@@ -629,10 +705,12 @@ final class CallService: ObservableObject {
     }
 
     private func clearCall() {
+        RingbackTone.shared.stop()
         pendingIncoming = nil
         pendingOfferSend = nil
         remoteVideoTrack = nil
         localVideoTrack = nil
+        isSpeakerOn = false
         currentCall?.phase = .ended
         currentCall = nil
     }
@@ -663,8 +741,11 @@ final class CallService: ObservableObject {
         store.appendCallLog(convID: info.convID, message: message)
     }
 
+    /// Relay time, when the home relay told us its clock: both ends of a call
+    /// then judge offer staleness on one clock, and a phone whose own clock is
+    /// off neither drops fresh offers as stale nor revives week-old ones.
     private func nowMs() -> Int64 {
-        Int64(Date().timeIntervalSince1970 * 1000)
+        Int64(Date().timeIntervalSince1970 * 1000) + (messages?.relayClient?.serverTimeOffsetMs ?? 0)
     }
 }
 

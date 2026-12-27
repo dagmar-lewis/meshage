@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import OSLog
 import Security
 
 /// Minimal ASN.1 DER writer + self-signed X.509 certificate builder.
@@ -238,7 +239,7 @@ enum CertificateBuilder {
         guard importStatus == errSecSuccess,
               let items = importResult as? [[String: Any]],
               let identity = items.first?[kSecImportItemIdentity as String] as! SecIdentity? else {
-            print("meshage-cert: PKCS#12 import failed (status \(importStatus)) — no SecIdentity available")
+            Logger(subsystem: "app.meshage", category: "identity").error("PKCS#12 import failed (status \(importStatus)) — no SecIdentity available")
             throw CertError.identityLinkFailed(importStatus)
         }
         return identity

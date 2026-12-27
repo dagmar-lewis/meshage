@@ -1,3 +1,4 @@
+import OSLog
 import SwiftUI
 import UIKit
 import UserNotifications
@@ -17,6 +18,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         Self.current = self
+        // PushKit must be live during launch: a VoIP push that wakes a killed
+        // app arrives before any scene exists (`onAppear` never runs on that
+        // path). Idempotent — AppEnvironment.init also registers it.
+        Self.environment?.push.registerVoIP()
         return true
     }
 
@@ -25,7 +30,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
-        print("meshage-push: APNs registration failed: \(error.localizedDescription)")
+        Logger(subsystem: "app.meshage", category: "push").error("APNs registration failed: \(error.localizedDescription, privacy: .public)")
     }
 
     /// Show banners while the app is foregrounded (the default is silent).
@@ -50,6 +55,7 @@ final class AppEnvironment: ObservableObject {
     let database: AppDatabase
     let store: ChatStore
     let identity: IdentityManager
+    let theme: ThemeManager
     let messages: MessageService
     let calls: CallService
     let push: PushService
@@ -64,9 +70,16 @@ final class AppEnvironment: ObservableObject {
         }
         identity = IdentityManager.shared
         store = ChatStore(database: database)
+        theme = ThemeManager(store: store)
         messages = MessageService(store: store, identity: identity)
         calls = CallService(store: store, identity: identity, messages: messages)
         messages.calls = calls
+        // Identity handoff (PLAN §2): a NEW identity replacing the current one
+        // first announces its successor bundle to every contact, sealed and
+        // signed by the old identity and queued in the outbox.
+        identity.willSwitchIdentity = { [weak messages] successor in
+            _ = messages?.queueIdentityHandoff(to: successor)
+        }
         push = PushService(store: store)
         push.incomingVoIPPush = { [weak self] callID in
             self?.handleVoIPPush(callID: callID)
@@ -76,19 +89,45 @@ final class AppEnvironment: ObservableObject {
             Task { try? await messages?.relayClient?.sendPushToken(kind: kind, token: token) }
         }
         AppDelegate.environment = self
+        // Register PushKit at launch (not only from onAppear): a VoIP push
+        // for a call has to find a PKPushRegistry when the app was woken in
+        // the background with no UI.
+        push.registerVoIP()
     }
 
-    /// Notification tap-through: surface the conversation (RootView consumes).
+    /// Notification tap-through: surface the conversation. `id` is whatever
+    /// the notification carried — a local conversation id, or the peer routing
+    /// id a sealed preview names (`conv` = sender routing id, the receiver's
+    /// thread key; conversation ids are local to each device).
     func openConversation(id: String) async {
-        pendingConversationID = id
+        if store.conversation(id: id) != nil {
+            pendingConversationID = id
+        } else if let conv = store.conversation(peerRoutingID: id) {
+            pendingConversationID = conv.id
+        }
+        // Opened from a push: the backlog behind it still has to be pulled.
+        messages.ensureConnected()
     }
 
     private var servicesStarted = false
 
     /// Idempotent: safe to call from both onAppear and scenePhase changes (a
     /// cold launch may go straight to .active and never fire onChange).
+    /// True when the process is a test host (unit tests run inside the app).
+    /// The environment variables XCTest sets at launch are the reliable
+    /// signal: `onAppear` can fire before the test bundle is injected, so
+    /// checking for the class alone once let the host app's own relay client
+    /// start dialing the user's real relay during a test run.
+    static var isRunningTests: Bool {
+        let env = ProcessInfo.processInfo.environment
+        return env["XCTestConfigurationFilePath"] != nil
+            || env["XCTestBundlePath"] != nil
+            || env["XCTestSessionIdentifier"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
     func startServices() {
-        guard !servicesStarted else { return }
+        guard !servicesStarted, !Self.isRunningTests else { return }
         servicesStarted = true
         debugOnboardIfNeeded()
         messages.start()
@@ -107,10 +146,10 @@ final class AppEnvironment: ObservableObject {
         let args = ProcessInfo.processInfo.arguments
         guard let idx = args.firstIndex(of: "-debug.onboard"), idx + 1 < args.count,
               !identity.isOnboarded else { return }
-        print("meshage-debug: creating identity via -debug.onboard")
-        Task {
+        Logger(subsystem: "app.meshage", category: "debug").info("creating identity via -debug.onboard")
+        Task { [identity] in
             try? await identity.createIdentity(alias: args[idx + 1])
-            print("meshage-debug: -debug.onboard finished, isOnboarded=\(identity.isOnboarded)")
+            Logger(subsystem: "app.meshage", category: "debug").info("-debug.onboard finished, isOnboarded=\(identity.isOnboarded)")
         }
     }
 
@@ -148,7 +187,8 @@ final class AppEnvironment: ObservableObject {
             UNUserNotificationCenter.current().delegate = appDelegate
         }
         // Debug/verification hook: `-debug.noNotifications` skips the prompt.
-        if ProcessInfo.processInfo.arguments.contains("-debug.noNotifications") { return }
+        // Under XCTest the host app must not prompt or register for push.
+        if ProcessInfo.processInfo.arguments.contains("-debug.noNotifications") || Self.isRunningTests { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
             if granted {
                 Task { @MainActor in
@@ -166,19 +206,47 @@ struct MeshageApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootSelector()
-                // CallScreenPresenter must sit *below* the environmentObject
-                // injections — later chain transforms wrap earlier ones, and
-                // environment values only flow downward, never up to ancestors.
-                .modifier(CallScreenPresenter())
-                .environmentObject(app.store)
-                .environmentObject(app.identity)
-                .environmentObject(app.messages)
-                .environmentObject(app.messages.blob)
-                .environmentObject(app.calls)
-                .environmentObject(app.push)
-                .environmentObject(app)
-                .animation(Theme.Motion.defaultSpring, value: app.identity.isOnboarded)
+            ThemeHost {
+                RootSelector()
+                    // CallScreenPresenter must sit *below* the environmentObject
+                    // injections — later chain transforms wrap earlier ones, and
+                    // environment values only flow downward, never up to ancestors.
+                    .modifier(CallScreenPresenter())
+            }
+            .environmentObject(app.store)
+            .environmentObject(app.identity)
+            .environmentObject(app.theme)
+            .environmentObject(app.messages)
+            .environmentObject(app.messages.blob)
+            .environmentObject(app.calls)
+            .environmentObject(app.push)
+            .environmentObject(app)
+            .animation(Theme.Motion.defaultSpring, value: app.identity.isOnboarded)
+        }
+    }
+}
+
+/// Keeps the theme-selection sheet outside the subtree that is rebuilt when
+/// the palette changes. Changing a theme bumps `ThemeManager.state.generation`,
+/// which recreates the app content below so every static `Palette` dynamic
+/// color resolves with the new theme; the sheet itself stays presented.
+private struct ThemeHost<Content: View>: View {
+    @EnvironmentObject private var theme: ThemeManager
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        ZStack {
+            content
+                .id(theme.state.generation)
+                .tint(Palette.accent)
+        }
+        .sheet(isPresented: $theme.showingAppearance) {
+            AppearanceView()
+                .environmentObject(theme)
         }
     }
 }

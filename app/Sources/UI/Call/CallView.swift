@@ -19,11 +19,16 @@ struct CallScreenPresenter: ViewModifier {
 }
 
 /// The live call surface: remote video full-bleed (video calls), state
-/// overlay, duration, local PiP, and the control bar (M6.4).
+/// overlay, duration, local PiP, and floating glass controls (M6.4).
 struct CallView: View {
     @EnvironmentObject private var calls: CallService
 
     let callID: String
+
+    /// Where the user dragged the local video PiP (relative to its top-right
+    /// resting spot); clamped to the screen on release.
+    @State private var pipOffset: CGSize = .zero
+    @GestureState private var pipDrag: CGSize = .zero
 
     private var info: CallService.CallInfo? {
         guard let info = calls.currentCall, info.id == callID else { return nil }
@@ -54,73 +59,119 @@ struct CallView: View {
     private func audioLayout(_ info: CallService.CallInfo) -> some View {
         VStack(spacing: Theme.Space.lg) {
             Spacer()
-            Image(systemName: info.video ? "video.fill" : "phone.fill")
-                .font(.system(size: 44, weight: .light))
-                .foregroundStyle(Palette.accent)
-                .frame(width: 110, height: 110)
-                .background(Circle().fill(Palette.accentSoft))
-            Text(info.peerAlias)
-                .font(.title.weight(.semibold))
-                .foregroundStyle(Palette.textPrimary)
-            statusText(info)
+            ZStack {
+                Circle()
+                    .strokeBorder(Palette.accent.opacity(0.10), lineWidth: 1)
+                    .frame(width: 196, height: 196)
+                Circle()
+                    .strokeBorder(Palette.accent.opacity(0.18), lineWidth: 1)
+                    .frame(width: 160, height: 160)
+                AvatarView(alias: info.peerAlias, size: 124)
+            }
+            .accessibilityHidden(true)
+
+            VStack(spacing: Theme.Space.xs) {
+                Text(info.peerAlias)
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(Palette.textPrimary)
+                    .multilineTextAlignment(.center)
+                statusText(info)
+            }
             Spacer()
         }
+        .padding(.horizontal, Theme.Space.lg)
     }
 
     private func videoLayout(_ info: CallService.CallInfo) -> some View {
-        ZStack {
-            if let remote = calls.remoteVideoTrack {
-                VideoCanvasView(track: remote.track, contentMode: .scaleAspectFill)
-                    .ignoresSafeArea()
-            } else {
-                // Connecting — quiet placeholder until their stream lands.
-                VStack(spacing: Theme.Space.md) {
-                    Image(systemName: "video.fill")
-                        .font(.system(size: 40, weight: .light))
-                        .foregroundStyle(Palette.textTertiary)
-                    statusText(info)
+        GeometryReader { geo in
+            ZStack {
+                if let remote = calls.remoteVideoTrack {
+                    VideoCanvasView(track: remote.track, contentMode: .scaleAspectFill)
+                        .ignoresSafeArea()
+                } else {
+                    // Connecting — quiet placeholder until their stream lands.
+                    VStack(spacing: Theme.Space.md) {
+                        Image(systemName: "video.fill")
+                            .font(.system(size: 40, weight: .light))
+                            .foregroundStyle(Palette.textTertiary)
+                        statusText(info)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            }
 
-            // Local PiP, top-right.
-            VStack {
-                HStack {
-                    Spacer()
-                    if let local = calls.localVideoTrack, info.isSendingVideo {
-                        VideoCanvasView(track: local.track, contentMode: .scaleAspectFill)
-                            .frame(width: 104, height: 148)
-                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.md))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: Theme.Radius.md)
-                                    .strokeBorder(Palette.separator, lineWidth: 1)
-                            )
-                            .padding(.trailing, Theme.Space.md)
-                            .padding(.top, Theme.Space.md)
-                            .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
+                // Local PiP: top-right by default, draggable anywhere on screen.
+                if let local = calls.localVideoTrack, info.isSendingVideo {
+                    let pipSize = CGSize(width: 104, height: 148)
+                    let margin = Theme.Space.md
+                    VStack {
+                        HStack {
+                            Spacer()
+                            VideoCanvasView(track: local.track, contentMode: .scaleAspectFill)
+                                .frame(width: pipSize.width, height: pipSize.height)
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous)
+                                        .strokeBorder(.white.opacity(0.22), lineWidth: 1)
+                                )
+                                .shadow(color: .black.opacity(0.4), radius: 14, y: 4)
+                                .padding(.trailing, margin)
+                                .padding(.top, margin)
+                                .offset(
+                                    x: clampedPipOffset(geo.size, pip: pipSize).width + pipDrag.width,
+                                    y: clampedPipOffset(geo.size, pip: pipSize).height + pipDrag.height
+                                )
+                                .gesture(
+                                    DragGesture()
+                                        .updating($pipDrag) { value, state, _ in state = value.translation }
+                                        .onEnded { value in
+                                            pipOffset = clampedPipOffset(
+                                                geo.size, pip: pipSize,
+                                                proposed: CGSize(
+                                                    width: pipOffset.width + value.translation.width,
+                                                    height: pipOffset.height + value.translation.height
+                                                )
+                                            )
+                                        }
+                                )
+                                .accessibilityLabel("Your video, drag to move")
+                        }
+                        Spacer()
                     }
                 }
-                Spacer()
             }
         }
+    }
+
+    /// Keeps the PiP fully on screen: x in [-(restingX - margin), 0] from the
+    /// top-right rest position, y between the top bar and the controls.
+    private func clampedPipOffset(_ container: CGSize, pip: CGSize, proposed: CGSize? = nil) -> CGSize {
+        let margin = Theme.Space.md
+        let restingX = container.width - pip.width - margin
+        let p = proposed ?? pipOffset
+        let minX = -(max(0, restingX - margin))
+        let maxY = max(0, container.height - pip.height - margin - 190) // clear of the control bar
+        return CGSize(width: min(0, max(minX, p.width)), height: min(maxY, max(margin, p.height)))
     }
 
     private func controlOverlay(_ info: CallService.CallInfo) -> some View {
         VStack {
-            // Top bar: name + status (video layout keeps these too).
+            // Top bar: name + status over video.
             if info.video {
                 VStack(spacing: Theme.Space.xxs) {
                     Text(info.peerAlias)
                         .font(.headline.weight(.semibold))
-                        .foregroundStyle(Palette.textPrimary)
+                        .foregroundStyle(.white)
                     if info.phase == .active {
                         TimelineView(.periodic(from: .now, by: 1)) { _ in
                             Text(durationString(info))
                                 .font(.caption.monospacedDigit())
-                                .foregroundStyle(Palette.textSecondary)
+                                .foregroundStyle(.white.opacity(0.8))
                         }
                     }
                 }
-                .padding(.top, Theme.Space.lg)
+                .padding(.top, Theme.Space.md)
+                .padding(.horizontal, Theme.Space.md)
+                .padding(.bottom, Theme.Space.xl)
                 .frame(maxWidth: .infinity)
                 .background(
                     LinearGradient(colors: [.black.opacity(0.5), .clear], startPoint: .top, endPoint: .bottom)
@@ -131,13 +182,21 @@ struct CallView: View {
 
             // Controls — active only; pre-connect shows just the cancel button.
             if info.phase == .active {
-                HStack(spacing: Theme.Space.xl) {
+                HStack(spacing: Theme.Space.sm) {
+                    Spacer(minLength: 0)
                     ControlButton(
                         systemImage: info.isMuted ? "mic.slash.fill" : "mic.fill",
                         label: info.isMuted ? "Unmute" : "Mute",
                         isOn: info.isMuted
                     ) {
                         calls.setMuted(!info.isMuted)
+                    }
+                    ControlButton(
+                        systemImage: calls.isSpeakerOn ? "speaker.wave.3.fill" : "speaker.fill",
+                        label: calls.isSpeakerOn ? "Speaker on" : "Speaker",
+                        isOn: calls.isSpeakerOn
+                    ) {
+                        calls.setSpeaker(!calls.isSpeakerOn)
                     }
                     if info.video {
                         ControlButton(
@@ -151,8 +210,10 @@ struct CallView: View {
                             calls.flipCamera()
                         }
                     }
+                    Spacer(minLength: 0)
                 }
-                .padding(.bottom, Theme.Space.xl)
+                .padding(.horizontal, Theme.Space.md)
+                .padding(.bottom, Theme.Space.md)
             }
 
             ControlButton(
@@ -164,7 +225,7 @@ struct CallView: View {
             ) {
                 Task { await calls.hangUp() }
             }
-            .padding(.bottom, Theme.Space.xxl)
+            .padding(.bottom, Theme.Space.xl + Theme.Space.sm)
         }
     }
 
@@ -176,18 +237,33 @@ struct CallView: View {
                 .font(.subheadline)
                 .foregroundStyle(Palette.textSecondary)
         case .ringing:
-            Text("Ringing…")
-                .font(.subheadline)
-                .foregroundStyle(Palette.textSecondary)
+            // "Calling…" until the callee's device confirms it is ringing,
+            // then "Ringing…". With no confirmation after a few seconds, say
+            // plainly that we are still waiting for their device (it may be
+            // offline; the relay rings it as soon as it is reachable).
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                VStack(spacing: Theme.Space.xs) {
+                    Text(info.peerRinging ? "Ringing…" : "Calling…")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Palette.textSecondary)
+                    if !info.peerRinging, Date().timeIntervalSince(info.startedAt) > 8 {
+                        Text("Waiting for \(info.peerAlias)'s device — it will ring as soon as it can be reached.")
+                            .font(.caption)
+                            .foregroundStyle(Palette.textTertiary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, Theme.Space.xl)
+                    }
+                }
+            }
         case .connecting:
             Text("Connecting…")
-                .font(.subheadline)
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(Palette.textSecondary)
         case .active:
             if !info.video {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
                     Text(durationString(info))
-                        .font(.body.monospacedDigit())
+                        .font(.body.weight(.medium).monospacedDigit())
                         .foregroundStyle(Palette.textSecondary)
                 }
             }
@@ -203,8 +279,8 @@ struct CallView: View {
     }
 }
 
-/// Round call-control button (mute/video/flip/end) — dark surface, high
-/// contrast against video, pressed feedback per design system.
+/// Round glass call-control button (mute/video/flip/end) — floating functional
+/// chrome over video or the dark call canvas; responds on press-down.
 struct ControlButton: View {
     let systemImage: String
     let label: String
@@ -213,30 +289,44 @@ struct ControlButton: View {
     var large = false
     let action: () -> Void
 
+    private var diameter: CGFloat { large ? 68 : 56 }
+    private var iconColor: Color {
+        if isDestructive { return .white }
+        return isOn ? Palette.onAccent : Palette.textPrimary
+    }
+
     var body: some View {
         Button(action: action) {
-            VStack(spacing: Theme.Space.xxs) {
-                Image(systemName: systemImage)
-                    .font(.system(size: large ? 26 : 20, weight: .medium))
-                    .foregroundStyle(foreground)
-                    .frame(width: large ? 72 : 56, height: large ? 72 : 56)
-                    .background(Circle().fill(fill))
+            VStack(spacing: Theme.Space.xxs + 2) {
+                ZStack {
+                    if isDestructive {
+                        Circle().fill(Palette.unreachable)
+                    } else if isOn {
+                        Circle().fill(Palette.accent)
+                    }
+                    Image(systemName: systemImage)
+                        .font(.system(size: large ? 24 : 19, weight: .semibold))
+                        .foregroundStyle(iconColor)
+                }
+                .frame(width: diameter, height: diameter)
+                .glassSurface(in: Circle(), interactive: true)
+                .overlay(
+                    Circle().strokeBorder(
+                        isDestructive ? Color.white.opacity(0.14) : Palette.glassHairline,
+                        lineWidth: 0.75
+                    )
+                )
+
                 Text(label)
-                    .font(.caption2)
+                    .font(.caption2.weight(.medium))
                     .foregroundStyle(Palette.textSecondary)
             }
         }
-        .scaleEffect(1) // pressed feedback:
         .buttonStyle(CallControlStyle())
-    }
-
-    private var foreground: Color {
-        isDestructive ? Palette.bubbleOutgoingText : (isOn ? Palette.textPrimary : Palette.textSecondary)
-    }
-
-    private var fill: Color {
-        if isDestructive { return Palette.unreachable }
-        return isOn ? Palette.surfaceElevated.opacity(0.9) : Palette.surface.opacity(0.55)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(label))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityValue(isDestructive ? "" : (isOn ? "on" : "off"))
     }
 }
 
@@ -290,26 +380,51 @@ struct VideoCanvasView: UIViewRepresentable {
 
 // MARK: - Call log rows (conversation timeline)
 
-/// One ended call in the thread — a quiet centered row, not a bubble.
+/// One ended call in the thread — a quiet centered row, not a bubble. When
+/// the thread supplies `onCallBack`, tapping the row places the call again.
 struct CallLogRow: View {
     let log: CallLog
     let isOutgoing: Bool
+    var onCallBack: (() -> Void)? = nil
 
     var body: some View {
-        HStack(spacing: Theme.Space.xs) {
+        Group {
+            if let onCallBack {
+                Button(action: onCallBack) { pill }
+                    .buttonStyle(.plain)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text("\(title), \(log.video ? "video call" : "call")"))
+                    .accessibilityHint("Calls back")
+                    .accessibilityAddTraits(.isButton)
+            } else {
+                pill
+                    .accessibilityElement(children: .combine)
+            }
+        }
+    }
+
+    private var pill: some View {
+        HStack(spacing: 6) {
             Image(systemName: log.video ? "video.fill" : "phone.fill")
-                .font(.system(size: 11))
+                .font(.system(size: 11, weight: .semibold))
             Text(title)
-                .font(.caption.weight(.medium))
+                .font(.caption.weight(.semibold))
             if log.state == .completed {
                 Text(log.durationText)
-                    .font(.caption.monospacedDigit())
+                    .font(.caption2.weight(.medium).monospacedDigit())
+                    .foregroundStyle(Palette.textTertiary)
+            }
+            if onCallBack != nil {
+                Image(systemName: "phone.arrow.up.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Palette.textTertiary)
             }
         }
         .foregroundStyle(color)
-        .padding(.horizontal, Theme.Space.md)
-        .padding(.vertical, Theme.Space.xs)
-        .background(color.opacity(0.10), in: Capsule())
+        .padding(.horizontal, Theme.Space.sm + 2)
+        .padding(.vertical, 7)
+        .background(Palette.surface, in: Capsule())
+        .overlay(Capsule().strokeBorder(Palette.separator, lineWidth: 0.75))
         .frame(maxWidth: .infinity)
         .padding(.vertical, Theme.Space.xxs)
     }

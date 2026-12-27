@@ -21,10 +21,18 @@ public struct ContactCard: Codable, Sendable, Equatable {
     public var endpoints: [Endpoint]
     /// Optional Tailscale node-share invite for this chat node.
     public var tailscaleInvite: String?
+    /// Protocol capabilities this build supports (`Capability` strings). Absent
+    /// on cards from older builds — senders then stick to the v1 payload set.
+    public var caps: [String]?
+    /// Optional short profile bio (≤140 chars), shared on the card and updated
+    /// live via `profile` control payloads. Cosmetic, unsigned metadata like alias.
+    public var bio: String?
 
     enum CodingKeys: String, CodingKey {
         case v, pub, alias, relay, endpoints
         case tailscaleInvite = "tsInvite"
+        case caps
+        case bio
     }
 
     public init(
@@ -32,7 +40,9 @@ public struct ContactCard: Codable, Sendable, Equatable {
         alias: String,
         relay: String? = nil,
         endpoints: [Endpoint] = [],
-        tailscaleInvite: String? = nil
+        tailscaleInvite: String? = nil,
+        caps: [String]? = Capability.current,
+        bio: String? = nil
     ) {
         self.v = 2
         self.pub = pub
@@ -40,6 +50,8 @@ public struct ContactCard: Codable, Sendable, Equatable {
         self.relay = relay
         self.endpoints = endpoints
         self.tailscaleInvite = tailscaleInvite
+        self.caps = caps
+        self.bio = bio
     }
 
     // MARK: Derived
@@ -59,6 +71,9 @@ public struct ContactCard: Codable, Sendable, Equatable {
         }
         if let relay, !(relay.hasPrefix("https://") || relay.hasPrefix("http://")) {
             throw MeshCoreError.cardDecodeFailure("relay URL must be http(s)")
+        }
+        if let bio, bio.count > 140 {
+            throw MeshCoreError.cardDecodeFailure("bio must be 140 characters or fewer")
         }
     }
 }

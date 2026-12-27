@@ -20,11 +20,23 @@ import Testing
     @Test func sealOpenRoundTrip() throws {
         let alice = TestFactory.keystore()
         let bob = TestFactory.keystore()
-        for kind in [CallSignal.Kind.offer, .answer, .ice, .hangup, .reject, .busy] {
+        for kind in [CallSignal.Kind.offer, .answer, .ringing, .ice, .hangup, .reject, .busy] {
             let body = try alice.sealCallSignal(signal(kind), to: bob.publicBundle)
             let opened = try bob.openCallSignal(body)
             #expect(opened == signal(kind))
         }
+    }
+
+    @Test func unknownKindDecodesLeniently() throws {
+        // A newer peer's signal kind still opens; the sender's message is
+        // readable and the kind is preserved for future handling.
+        let json = #"{"callID":"c-1","kind":"video-upgrade","media":{"video":true},"ts":1700000000000}"#
+        let decoded = try JSONDecoder().decode(CallSignal.self, from: Data(json.utf8))
+        #expect(decoded.kind == .unknown("video-upgrade"))
+        let reencoded = try JSONEncoder().encode(decoded)
+        let roundTripped = try JSONDecoder().decode(CallSignal.self, from: reencoded)
+        #expect(roundTripped.kind == .unknown("video-upgrade"))
+        #expect(roundTripped.callID == "c-1")
     }
 
     @Test func wrongRecipientCannotOpen() throws {
@@ -97,5 +109,15 @@ import Testing
         #expect(CallSignal.sdpMatchesFingerprint(two, expected: "AB:CD"))
         let mismatched = "a=fingerprint:sha-256 AB:CD\na=fingerprint:sha-256 99:88\n"
         #expect(!CallSignal.sdpMatchesFingerprint(mismatched, expected: "AB:CD"))
+    }
+
+    @Test func crlfSDPFingerprintsMatch() {
+        // Real WebRTC SDPs use CRLF line endings — the fingerprint parser
+        // must not leave a trailing \r on the hex.
+        let crlf = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=fingerprint:sha-256 AB:CD:EF:01\r\na=sendrecv\r\n"
+        #expect(CallSignal.dtlsFingerprint(inSDP: crlf) == "AB:CD:EF:01")
+        #expect(CallSignal.sdpMatchesFingerprint(crlf, expected: "AB:CD:EF:01"))
+        #expect(CallSignal.sdpMatchesFingerprint(crlf, expected: "ab:cd:ef:01"))
+        #expect(!CallSignal.sdpMatchesFingerprint(crlf, expected: "11:22:33:44"))
     }
 }

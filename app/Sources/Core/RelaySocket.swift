@@ -1,5 +1,22 @@
 import Foundation
 
+/// One live relay connection — the seam between `RelayClient` and the network.
+/// `RelaySocket` is the WebSocket implementation; tests drive the same client
+/// over an in-memory wire that speaks to a real `RelayCore.WebSocketHub`.
+protocol RelayWire: Sendable {
+    var isOpen: Bool { get async }
+    /// Open (or re-open) the connection. A live one is left untouched.
+    func open(_ url: URL) async
+    /// Close. Pending receives/pings resume with errors.
+    func close() async
+    /// Send one wire frame; throws when the write fails (connection dead).
+    func send(_ data: Data) async throws
+    /// Await the next frame. Throws on close/failure — the caller's loop ends.
+    func receiveOnce() async throws -> Data
+    /// Round-trip liveness probe with a hard deadline.
+    func ping(timeout: Duration) async throws
+}
+
 /// One live relay WebSocket, owned by an actor so sends and receives are
 /// serialized and every failure surfaces to the caller (PLAN-v5 §6.1).
 ///
@@ -96,6 +113,8 @@ actor RelaySocket {
         }
     }
 }
+
+extension RelaySocket: RelayWire {}
 
 /// Resume-once wrapper: `sendPing`'s completion and its timeout task race, and
 /// a continuation must resume exactly once.

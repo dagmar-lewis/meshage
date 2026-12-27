@@ -96,7 +96,7 @@ final class PushGatewayHTTPTests: XCTestCase {
         _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "feedface0001", kind: nil))
         _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "feedface0002", kind: nil))
 
-        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: routingID, relayURL: "https://relay.example", kind: nil))
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: routingID, relayURL: "https://relay.example", kind: nil, preview: nil, conv: nil))
         XCTAssertEqual(res.status, .ok)
         let decoded = try JSONDecoder().decode(PushResultResponse.self, from: Data(res.body.readableBytesView))
         XCTAssertEqual(decoded.sent, 2)
@@ -106,7 +106,7 @@ final class PushGatewayHTTPTests: XCTestCase {
     }
 
     func testPushUnknownRoutingIDSendsNothing() async throws {
-        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: String(repeating: "c", count: 64), relayURL: nil, kind: nil))
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: String(repeating: "c", count: 64), relayURL: nil, kind: nil, preview: nil, conv: nil))
         XCTAssertEqual(res.status, .ok)
         let decoded = try JSONDecoder().decode(PushResultResponse.self, from: Data(res.body.readableBytesView))
         XCTAssertEqual(decoded.sent, 0)
@@ -120,7 +120,7 @@ final class PushGatewayHTTPTests: XCTestCase {
         _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "cafebabe02", kind: nil))
         await sender.failUnregistered("deadbeef01")
 
-        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: routingID, relayURL: nil, kind: nil))
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: routingID, relayURL: nil, kind: nil, preview: nil, conv: nil))
         XCTAssertEqual(res.status, .ok)
         let decoded = try JSONDecoder().decode(PushResultResponse.self, from: Data(res.body.readableBytesView))
         XCTAssertEqual(decoded.sent, 1)
@@ -129,8 +129,73 @@ final class PushGatewayHTTPTests: XCTestCase {
     }
 
     func testPushRejectsBadRoutingID() async throws {
-        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: "nope", relayURL: nil, kind: nil))
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: "nope", relayURL: nil, kind: nil, preview: nil, conv: nil))
         XCTAssertEqual(res.status, .badRequest)
+    }
+
+    // MARK: Preview + conv pass-through (decision D2)
+
+    func testPushCarriesPreviewAndConvToSender() async throws {
+        let routingID = String(repeating: "f", count: 64)
+        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "feedface0003", kind: nil))
+
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: routingID, relayURL: nil, kind: nil, preview: "AAECAwQ=", conv: "conv-9"))
+        XCTAssertEqual(res.status, .ok)
+        let sends = await sender.recorded()
+        XCTAssertEqual(sends.count, 1)
+        XCTAssertEqual(sends.first?.preview, "AAECAwQ=")
+        XCTAssertEqual(sends.first?.conv, "conv-9")
+    }
+
+    func testPushDropsOversizePreview() async throws {
+        let routingID = String(repeating: "0", count: 64)
+        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "feedface0004", kind: nil))
+
+        // One byte over the cap: the preview is dropped with a warning — the
+        // alert degrades to the content-free fallback, the push still goes.
+        let oversize = String(repeating: "A", count: 3001)
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: routingID, relayURL: nil, kind: nil, preview: oversize, conv: nil))
+        XCTAssertEqual(res.status, .ok)
+        var sends = await sender.recorded()
+        XCTAssertEqual(sends.count, 1)
+        XCTAssertNil(sends.first?.preview)
+
+        // Exactly at the cap it passes through.
+        let atCap = String(repeating: "B", count: 3000)
+        _ = try await performJSON(.POST, "push", PushHookRequest(routingID: routingID, relayURL: nil, kind: nil, preview: atCap, conv: nil))
+        sends = await sender.recorded()
+        XCTAssertEqual(sends.last?.preview, atCap)
+    }
+
+    func testVoipPushDropsPreviewAndKeepsConv() async throws {
+        let routingID = String(repeating: "1", count: 64)
+        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "feedface0005", kind: "voip"))
+
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: routingID, relayURL: nil, kind: "voip", preview: "AAECAwQ=", conv: "conv-7"))
+        XCTAssertEqual(res.status, .ok)
+        let sends = await sender.recorded()
+        XCTAssertEqual(sends.count, 1)
+        XCTAssertEqual(sends.first?.kind, .voip)
+        XCTAssertNil(sends.first?.preview)
+        XCTAssertEqual(sends.first?.conv, "conv-7")
+    }
+
+    // MARK: Prune vs keep on APNs rejections
+
+    func testPushPrunesInvalidTokensButKeepsRejectedOnes() async throws {
+        let routingID = String(repeating: "2", count: 64)
+        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "deadbeef01", kind: nil))
+        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "cafebabe02", kind: nil))
+        _ = try await performJSON(.POST, "register", PushRegisterRequest(routingID: routingID, token: "facefeed03", kind: nil))
+        await sender.failUnregistered("deadbeef01") // 410 / 400 BadDeviceToken → prune
+        await sender.failRejected("cafebabe02")     // other 400 → log, keep
+
+        let res = try await performJSON(.POST, "push", PushHookRequest(routingID: routingID, relayURL: nil, kind: nil, preview: nil, conv: nil))
+        XCTAssertEqual(res.status, .ok)
+        let decoded = try JSONDecoder().decode(PushResultResponse.self, from: Data(res.body.readableBytesView))
+        XCTAssertEqual(decoded.sent, 1)
+        let tokens = await services.tokens.tokens(for: routingID)
+        XCTAssertEqual(tokens, ["cafebabe02", "facefeed03"])
     }
 
     // MARK: Shared secret
@@ -152,7 +217,7 @@ final class PushGatewayHTTPTests: XCTestCase {
             }
             let data: Data
             if path == "push" {
-                data = try JSONEncoder().encode(PushHookRequest(routingID: routingID, relayURL: nil, kind: nil))
+                data = try JSONEncoder().encode(PushHookRequest(routingID: routingID, relayURL: nil, kind: nil, preview: nil, conv: nil))
             } else {
                 data = try JSONEncoder().encode(PushRegisterRequest(routingID: routingID, token: "feedface0099", kind: nil))
             }
@@ -188,5 +253,74 @@ final class PushGatewayHTTPTests: XCTestCase {
         // The default services have no shared secret: headerless calls work.
         let res = try await performJSON(.POST, "register", PushRegisterRequest(routingID: String(repeating: "1", count: 64), token: "feedface0011", kind: nil))
         XCTAssertEqual(res.status, .ok)
+    }
+
+    // MARK: Rate limits (per-IP token buckets, PLAN-v5 §5.5)
+
+    /// Own app with tiny per-minute limits (the shared "unknown" bucket of
+    /// the test transport counts every call).
+    private func makeLimitedApp(
+        pushPerMin: Int,
+        registerPerMin: Int
+    ) async throws -> (Application, CountingPushSender, URL) {
+        let dir = TestSupport.tempDir()
+        let counting = CountingPushSender()
+        let limited = TestSupport.makeServices(dataDir: dir, mutate: { config in
+            config.pushRateLimitPerMin = pushPerMin
+            config.registerRateLimitPerMin = registerPerMin
+        }, sender: counting)
+        let app = try await Application.make(.testing)
+        try await PushGatewayEntryPoint.configure(app, services: limited)
+        return (app, counting, dir)
+    }
+
+    func testPushRateLimitReturns429() async throws {
+        let (app, _, dir) = try await makeLimitedApp(pushPerMin: 2, registerPerMin: 120)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let tester = try app.testable()
+        func push() async throws -> TestingHTTPResponse {
+            let data = try JSONEncoder().encode(PushHookRequest(routingID: String(repeating: "3", count: 64), relayURL: nil, kind: nil, preview: nil, conv: nil))
+            let request = XCTHTTPRequest(
+                method: .POST,
+                url: URI(string: "/push"),
+                headers: HTTPHeaders([("content-type", "application/json")]),
+                body: ByteBuffer(bytes: [UInt8](data))
+            )
+            return try await tester.performTest(request: request)
+        }
+
+        let first = try await push()
+        let second = try await push()
+        let third = try await push()
+        XCTAssertEqual(first.status, .ok)
+        XCTAssertEqual(second.status, .ok)
+        XCTAssertEqual(third.status, .tooManyRequests)
+
+        try? await app.asyncShutdown()
+    }
+
+    func testRegisterRateLimitReturns429() async throws {
+        let (app, _, dir) = try await makeLimitedApp(pushPerMin: 600, registerPerMin: 1)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let tester = try app.testable()
+        func register(_ token: String) async throws -> TestingHTTPResponse {
+            let data = try JSONEncoder().encode(PushRegisterRequest(routingID: String(repeating: "4", count: 64), token: token, kind: nil))
+            let request = XCTHTTPRequest(
+                method: .POST,
+                url: URI(string: "/register"),
+                headers: HTTPHeaders([("content-type", "application/json")]),
+                body: ByteBuffer(bytes: [UInt8](data))
+            )
+            return try await tester.performTest(request: request)
+        }
+
+        let first = try await register("feedface0011")
+        let second = try await register("feedface0012")
+        XCTAssertEqual(first.status, .ok)
+        XCTAssertEqual(second.status, .tooManyRequests)
+
+        try? await app.asyncShutdown()
     }
 }

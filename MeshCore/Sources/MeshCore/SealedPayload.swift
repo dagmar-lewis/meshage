@@ -2,17 +2,78 @@ import Foundation
 
 /// Everything that travels inside an encrypted message body. Relays never see
 /// any of this — `Envelope.body` is `SealedBody.base64` of a sealed `InnerPayload`.
+///
+/// Payload kinds are additive and decode leniently: a kind this build does not
+/// know becomes `Kind.unknown`, so the app can ack and show a placeholder
+/// instead of failing the whole message. Senders gate newer kinds on the
+/// peer's advertised capabilities (`Capability`) so unupdated peers never
+/// receive what they cannot parse.
 public struct InnerPayload: Codable, Sendable, Equatable {
-    public enum Kind: String, Codable, Sendable {
+    public enum Kind: Sendable, Hashable {
         case text
-        case attachmentMeta = "attachment-meta"
+        case attachmentMeta
         case receipt
-        case endpointUpdate = "endpoint-update"
+        case endpointUpdate
+        /// Add or remove an emoji reaction to a message (`reaction`).
+        case reaction
+        /// Delete a previously sent message for everyone (`delete`).
+        case delete
+        /// Replace the text of a previously sent message (`edit`).
+        case edit
+        /// The sender's identity moved to a new device (`identity-handoff`).
+        case identityHandoff
+        /// Change the conversation's disappearing-message timer (`disappear`).
+        case disappear
+        /// Group membership / name sync for fan-out groups (`group-info`).
+        case groupInfo
+        /// The sender's profile changed (alias and/or bio) (`profile`).
+        case profile
+        /// A kind this build does not know.
+        case unknown(String)
+
+        public var rawValue: String {
+            switch self {
+            case .text: return "text"
+            case .attachmentMeta: return "attachment-meta"
+            case .receipt: return "receipt"
+            case .endpointUpdate: return "endpoint-update"
+            case .reaction: return "reaction"
+            case .delete: return "delete"
+            case .edit: return "edit"
+            case .identityHandoff: return "identity-handoff"
+            case .disappear: return "disappear"
+            case .groupInfo: return "group-info"
+            case .profile: return "profile"
+            case let .unknown(raw): return raw
+            }
+        }
+
+        public init(rawValue: String) {
+            switch rawValue {
+            case "text": self = .text
+            case "attachment-meta": self = .attachmentMeta
+            case "receipt": self = .receipt
+            case "endpoint-update": self = .endpointUpdate
+            case "reaction": self = .reaction
+            case "delete": self = .delete
+            case "edit": self = .edit
+            case "identity-handoff": self = .identityHandoff
+            case "disappear": self = .disappear
+            case "group-info": self = .groupInfo
+            case "profile": self = .profile
+            default: self = .unknown(rawValue)
+            }
+        }
+
+        public var isKnown: Bool {
+            if case .unknown = self { return false }
+            return true
+        }
     }
 
     /// What kind of payload this is.
     public var kind: Kind
-    /// Plaintext for `.text`.
+    /// Plaintext for `.text` (and the new text for `.edit`).
     public var text: String?
     /// Attachment metadata for `.attachmentMeta`.
     public var attachment: AttachmentMeta?
@@ -20,6 +81,27 @@ public struct InnerPayload: Codable, Sendable, Equatable {
     public var receipt: ReceiptPayload?
     /// Fresh endpoints for `.endpointUpdate` (endpoint churn, PLAN §3).
     public var endpoints: [Endpoint]?
+    /// Message id this message replies to (text / attachment).
+    public var replyTo: String?
+    /// Reaction payload for `.reaction`.
+    public var reaction: ReactionPayload?
+    /// Remote-delete payload for `.delete`.
+    public var delete: DeletePayload?
+    /// Edit payload for `.edit`.
+    public var edit: EditPayload?
+    /// Identity handoff payload for `.identityHandoff`.
+    public var handoff: IdentityHandoffPayload?
+    /// Disappearing-message timer for `.disappear`.
+    public var disappear: DisappearingTimer?
+    /// Group state for `.groupInfo`.
+    public var group: GroupInfoPayload?
+    /// Profile update for `.profile`.
+    public var profile: ProfilePayload?
+
+    enum CodingKeys: String, CodingKey {
+        case kind, text, attachment, receipt, endpoints, replyTo
+        case reaction, delete, edit, handoff, disappear, group, profile
+    }
 
     public init(text: String) {
         self.kind = .text
@@ -40,6 +122,75 @@ public struct InnerPayload: Codable, Sendable, Equatable {
         self.kind = .endpointUpdate
         self.endpoints = endpoints
     }
+
+    public init(reaction: ReactionPayload) {
+        self.kind = .reaction
+        self.reaction = reaction
+    }
+
+    public init(delete: DeletePayload) {
+        self.kind = .delete
+        self.delete = delete
+    }
+
+    public init(edit: EditPayload) {
+        self.kind = .edit
+        self.edit = edit
+    }
+
+    public init(handoff: IdentityHandoffPayload) {
+        self.kind = .identityHandoff
+        self.handoff = handoff
+    }
+
+    public init(disappear: DisappearingTimer) {
+        self.kind = .disappear
+        self.disappear = disappear
+    }
+
+    public init(group: GroupInfoPayload) {
+        self.kind = .groupInfo
+        self.group = group
+    }
+
+    public init(profile: ProfilePayload) {
+        self.kind = .profile
+        self.profile = profile
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        kind = Kind(rawValue: try container.decode(String.self, forKey: .kind))
+        text = try container.decodeIfPresent(String.self, forKey: .text)
+        attachment = try container.decodeIfPresent(AttachmentMeta.self, forKey: .attachment)
+        receipt = try container.decodeIfPresent(ReceiptPayload.self, forKey: .receipt)
+        endpoints = try container.decodeIfPresent([Endpoint].self, forKey: .endpoints)
+        replyTo = try container.decodeIfPresent(String.self, forKey: .replyTo)
+        reaction = try container.decodeIfPresent(ReactionPayload.self, forKey: .reaction)
+        delete = try container.decodeIfPresent(DeletePayload.self, forKey: .delete)
+        edit = try container.decodeIfPresent(EditPayload.self, forKey: .edit)
+        handoff = try container.decodeIfPresent(IdentityHandoffPayload.self, forKey: .handoff)
+        disappear = try container.decodeIfPresent(DisappearingTimer.self, forKey: .disappear)
+        group = try container.decodeIfPresent(GroupInfoPayload.self, forKey: .group)
+        profile = try container.decodeIfPresent(ProfilePayload.self, forKey: .profile)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(kind.rawValue, forKey: .kind)
+        try container.encodeIfPresent(text, forKey: .text)
+        try container.encodeIfPresent(attachment, forKey: .attachment)
+        try container.encodeIfPresent(receipt, forKey: .receipt)
+        try container.encodeIfPresent(endpoints, forKey: .endpoints)
+        try container.encodeIfPresent(replyTo, forKey: .replyTo)
+        try container.encodeIfPresent(reaction, forKey: .reaction)
+        try container.encodeIfPresent(delete, forKey: .delete)
+        try container.encodeIfPresent(edit, forKey: .edit)
+        try container.encodeIfPresent(handoff, forKey: .handoff)
+        try container.encodeIfPresent(disappear, forKey: .disappear)
+        try container.encodeIfPresent(group, forKey: .group)
+        try container.encodeIfPresent(profile, forKey: .profile)
+    }
 }
 
 /// Metadata announcing an encrypted attachment whose encrypted bytes live in
@@ -55,18 +206,28 @@ public struct AttachmentMeta: Codable, Sendable, Equatable {
     public var size: Int
     /// SHA-256 of the *encrypted* blob, so each side can verify assembled chunks.
     public var sha256: String
+    /// Random per-blob AES-256 content key (base64), sealed inside this
+    /// message. Present on new attachments; absent on legacy ones, whose key
+    /// derives from the pairwise static secret instead (no forward secrecy).
+    public var key: String?
+    /// Playback duration in ms for audio / video attachments.
+    public var durationMs: Int?
 
-    public init(blobID: String, name: String, mimeType: String, size: Int, sha256: String) {
+    public init(blobID: String, name: String, mimeType: String, size: Int, sha256: String, key: String? = nil, durationMs: Int? = nil) {
         self.blobID = blobID
         self.name = name
         self.mimeType = mimeType
         self.size = size
         self.sha256 = sha256
+        self.key = key
+        self.durationMs = durationMs
     }
 }
 
-/// Read receipt: which message and which state. Only sent direct (transport `receipt`)
-/// or sealed inside a `msg` when a relay is in the path.
+/// Delivery / read receipt: which messages and which state. Sealed receipts
+/// travel like any message over a relay; the legacy unsealed form is
+/// direct-only. `messageIDs` carries a batch (one receipt for many messages);
+/// `messageID` is the single-message form older peers understand.
 public struct ReceiptPayload: Codable, Sendable, Equatable {
     public enum State: String, Codable, Sendable {
         case delivered
@@ -75,10 +236,129 @@ public struct ReceiptPayload: Codable, Sendable, Equatable {
 
     public var messageID: String
     public var state: State
+    /// Additional message ids this receipt covers, beyond `messageID`.
+    public var messageIDs: [String]?
 
-    public init(messageID: String, state: State) {
+    public init(messageID: String, state: State, messageIDs: [String]? = nil) {
         self.messageID = messageID
         self.state = state
+        self.messageIDs = messageIDs
+    }
+
+    /// Every id this receipt covers, deduplicated, `messageID` first.
+    public var allMessageIDs: [String] {
+        var seen: Set<String> = [messageID]
+        var out = [messageID]
+        for id in messageIDs ?? [] where seen.insert(id).inserted {
+            out.append(id)
+        }
+        return out
+    }
+
+    public static func covering(_ ids: [String], state: State) -> ReceiptPayload {
+        guard let first = ids.first else {
+            return ReceiptPayload(messageID: "", state: state)
+        }
+        return ReceiptPayload(messageID: first, state: state, messageIDs: Array(ids.dropFirst()))
+    }
+}
+
+/// One emoji reaction on one message. An empty `emoji` removes the reaction.
+public struct ReactionPayload: Codable, Sendable, Equatable {
+    public var messageID: String
+    public var emoji: String
+
+    public init(messageID: String, emoji: String) {
+        self.messageID = messageID
+        self.emoji = emoji
+    }
+}
+
+/// Remote delete: the sender withdraws `messageID` for everyone.
+public struct DeletePayload: Codable, Sendable, Equatable {
+    public var messageID: String
+
+    public init(messageID: String) {
+        self.messageID = messageID
+    }
+}
+
+/// Edit: replace `messageID`'s text with `text`.
+public struct EditPayload: Codable, Sendable, Equatable {
+    public var messageID: String
+    public var text: String
+
+    public init(messageID: String, text: String) {
+        self.messageID = messageID
+        self.text = text
+    }
+}
+
+/// Profile update: the sender's display alias and/or bio changed. Sent as a
+/// sealed control payload (consumes a seq like reactions/edits) to contacts
+/// that advertise `profile-1`. Cosmetic metadata, authenticated by the
+/// enclosing envelope signature; never includes private keys or endpoints.
+public struct ProfilePayload: Codable, Sendable, Equatable {
+    /// New display alias (1...64 chars when present).
+    public var alias: String?
+    /// New bio (`""` clears; ≤140 chars when present; nil = unchanged).
+    public var bio: String?
+
+    public init(alias: String? = nil, bio: String? = nil) {
+        self.alias = alias
+        self.bio = bio
+    }
+}
+
+/// Identity handoff: sent from the OLD identity, sealed to each contact, it
+/// names the successor bundle so contacts can re-link the conversation
+/// history without the old key ever leaving its Secure Enclave.
+public struct IdentityHandoffPayload: Codable, Sendable, Equatable {
+    /// The new identity's `IdentityPublicBundle.base64`.
+    public var pub: String
+
+    public init(pub: String) {
+        self.pub = pub
+    }
+
+    public var successor: IdentityPublicBundle? { IdentityPublicBundle(base64: pub) }
+}
+
+/// Disappearing-message timer for a conversation. `seconds == 0` turns it off.
+public struct DisappearingTimer: Codable, Sendable, Equatable {
+    public var seconds: Int
+
+    public init(seconds: Int) {
+        self.seconds = seconds
+    }
+
+    public static let off = DisappearingTimer(seconds: 0)
+}
+
+/// Group state for fan-out groups: the member bundles each member needs to
+/// seal to, distributed pairwise by whoever changes the membership.
+public struct GroupInfoPayload: Codable, Sendable, Equatable {
+    public struct Member: Codable, Sendable, Equatable {
+        public var alias: String
+        public var pub: String
+
+        public init(alias: String, pub: String) {
+            self.alias = alias
+            self.pub = pub
+        }
+
+        public var identity: IdentityPublicBundle? { IdentityPublicBundle(base64: pub) }
+    }
+
+    /// Monotonic revision; members ignore state older than what they hold.
+    public var revision: Int
+    public var name: String
+    public var members: [Member]
+
+    public init(revision: Int, name: String, members: [Member]) {
+        self.revision = revision
+        self.name = name
+        self.members = members
     }
 }
 

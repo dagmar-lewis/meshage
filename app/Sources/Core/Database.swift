@@ -102,6 +102,60 @@ final class AppDatabase: Sendable {
             }
         }
 
+        // v4: what the PLAN-v5 delivery fixes and the rich-message features
+        // persist — capability sets / renames / verification stamps on
+        // contacts, pins / mutes / drafts / disappearing timer on
+        // conversations, reply / edit / delete / expiry on messages, plus
+        // message requests, reactions and the receive-side gap stash.
+        migrator.registerMigration("v4") { db in
+            try db.alter(table: "contact") { t in
+                t.add(column: "customAlias", .text)
+                t.add(column: "capsJSON", .text).notNull().defaults(to: "[]")
+                t.add(column: "verifiedAt", .double).notNull().defaults(to: 0)
+            }
+            try db.alter(table: "conversation") { t in
+                t.add(column: "isPinned", .boolean).notNull().defaults(to: false)
+                t.add(column: "mutedUntil", .double).notNull().defaults(to: 0)
+                t.add(column: "draft", .text)
+                t.add(column: "disappearSeconds", .integer).notNull().defaults(to: 0)
+            }
+            try db.alter(table: "message") { t in
+                t.add(column: "replyTo", .text)
+                t.add(column: "editedAt", .double)
+                t.add(column: "deletedAt", .double)
+                t.add(column: "expiresAt", .double)
+            }
+            try db.create(table: "message_request") { t in
+                t.primaryKey("id", .text)
+                t.column("senderRoutingID", .text).notNull().indexed()
+                t.column("senderBundle", .text).notNull()
+                t.column("envelopeData", .blob).notNull()
+                t.column("preview", .text).notNull().defaults(to: "")
+                t.column("ts", .double).notNull()
+            }
+            try db.create(table: "reaction") { t in
+                t.primaryKey(["messageID", "senderRoutingID"])
+                t.column("messageID", .text).notNull().indexed()
+                t.column("senderRoutingID", .text).notNull()
+                t.column("emoji", .text).notNull()
+                t.column("ts", .double).notNull()
+            }
+            try db.create(table: "gap_chain") { t in
+                t.primaryKey(["conv", "seq"])
+                t.column("conv", .text).notNull()
+                t.column("seq", .integer).notNull()
+                t.column("chain", .blob).notNull()
+            }
+        }
+
+        // v5: profiles — optional short bio on contacts (from cards / profile
+        // update payloads).
+        migrator.registerMigration("v5") { db in
+            try db.alter(table: "contact") { t in
+                t.add(column: "bio", .text)
+            }
+        }
+
         return migrator
     }
 }

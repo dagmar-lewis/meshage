@@ -42,11 +42,32 @@ public enum BlobCrypto {
 
 public extension AgreementKeySource {
     /// Per-blob key for this peer pair (senders and receivers agree on blobID).
+    /// Legacy path: the key derives from the *static* pairwise secret, so it
+    /// has no forward secrecy. New attachments carry a random content key
+    /// inside the sealed message instead (`AttachmentMeta.key`).
     func blobKey(with peer: IdentityPublicBundle, blobID: String) throws -> SymmetricKey {
         guard let peerKey = peer.agreementKey else {
             throw MeshCoreError.cryptoFailure("peer agreement key malformed")
         }
         let secret = try sharedSecretBytes(with: peerKey)
         return BlobCrypto.key(sharedSecret: secret, blobID: blobID)
+    }
+}
+
+public extension BlobCrypto {
+    /// A fresh random AES-256 content key for one attachment.
+    static func randomContentKey() -> SymmetricKey {
+        SymmetricKey(size: .bits256)
+    }
+
+    /// Decode a content key from its base64 wire form (`AttachmentMeta.key`).
+    static func contentKey(base64: String) -> SymmetricKey? {
+        guard let data = Data(base64Encoded: base64), data.count == 32 else { return nil }
+        return SymmetricKey(data: data)
+    }
+
+    /// Base64 wire form of a content key.
+    static func base64(_ key: SymmetricKey) -> String {
+        key.withUnsafeBytes { Data($0) }.base64EncodedString()
     }
 }

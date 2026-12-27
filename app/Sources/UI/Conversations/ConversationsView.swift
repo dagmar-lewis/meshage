@@ -1,51 +1,29 @@
 import SwiftUI
 
-/// Conversation list — where am I, who can I talk to, what's new (PLAN-v5 §7.5).
-/// Rows show the same things every messenger shows (preview, time, unread) so
-/// Meshage reads as a real messenger; connection state stays out of the rows
-/// (it was the default badge and read as "broken") and lives in one banner.
+/// Conversation list — where am I, who can I talk to, what's new.
+/// Rows read like every modern messenger (avatar, preview, time, unread);
+/// connection state never nags in the rows — it lives in one slim banner and
+/// a plain-language route sheet.
 struct ConversationsView: View {
     @EnvironmentObject private var store: ChatStore
     @EnvironmentObject private var messages: MessageService
     @EnvironmentObject private var identity: IdentityManager
+    @EnvironmentObject private var app: AppEnvironment
+    /// Navigation stack path — driven by taps on the list AND by notification
+    /// tap-through (`app.pendingConversationID`).
+    @State private var path: [String] = []
+    @State private var query = ""
+    /// The conversation awaiting delete confirmation (nil = no dialog).
+    @State private var pendingDelete: Conversation?
+    @State private var showConnectionSheet = false
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             Group {
-                if store.conversations.isEmpty {
-                    VStack {
-                        EmptyStateView(
-                            icon: "bubble.left.and.bubble.right",
-                            title: "No conversations yet",
-                            detail: "Add a contact by scanning their card — then chat directly over your shared network, or through a relay when you're apart."
-                        )
-                        NavigationLink(value: "add-contact") {
-                            Label("Add a contact", systemImage: "qrcode.viewfinder")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(Palette.accent)
-                        }
-                        .padding(.bottom, Theme.Space.xl)
-                    }
+                if isEmptyList {
+                    emptyConversations
                 } else {
-                    List {
-                        ConnectionBanner(state: messages.relayState)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                        ForEach(store.conversations) { conv in
-                            NavigationLink(value: conv.id) {
-                                ConversationRow(
-                                    conversation: conv,
-                                    contact: store.contact(routingID: conv.peerRoutingID),
-                                    lastMessage: store.messagesByConv[conv.id]?.last,
-                                    isTyping: messages.typingFrom.contains(conv.peerRoutingID)
-                                )
-                            }
-                            .listRowSeparatorTint(Palette.separator)
-                        }
-                    }
-                    .listStyle(.insetGrouped)
-                    .scrollContentBackground(.hidden)
-                    .background(Palette.background)
+                    conversationList
                 }
             }
             .background(Palette.background)
@@ -53,6 +31,8 @@ struct ConversationsView: View {
             .navigationDestination(for: String.self) { value in
                 if value == "add-contact" {
                     AddContactView()
+                } else if value == "requests" {
+                    RequestsView()
                 } else if store.conversation(id: value) != nil {
                     ChatView(conversationID: value)
                 }
@@ -62,43 +42,340 @@ struct ConversationsView: View {
                     NavigationLink(value: "add-contact") {
                         Image(systemName: "qrcode.viewfinder")
                     }
+                    .accessibilityLabel("Add contact")
+                }
+            }
+            .onAppear { openPendingConversation() }
+            .onChange(of: app.pendingConversationID) { _, _ in openPendingConversation() }
+            .sheet(isPresented: $showConnectionSheet) {
+                ConnectionSheet()
+                    .presentationDetents([.medium])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(Theme.Radius.sheet)
+            }
+            .confirmationDialog(
+                "Delete this chat from this device?",
+                isPresented: deleteDialogShown,
+                titleVisibility: .visible,
+                presenting: pendingDelete
+            ) { conv in
+                Button("Delete", role: .destructive) {
+                    store.clearMessages(convID: conv.id)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("Messages are removed here only.")
+            }
+        }
+    }
+
+    private var isEmptyList: Bool {
+        store.conversations.isEmpty && store.pendingRequests.isEmpty
+    }
+
+    private var emptyConversations: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: Theme.Space.xl)
+            EmptyStateView(
+                icon: "bubble.left.and.bubble.right.fill",
+                title: "No conversations yet",
+                detail: "Add a contact by scanning their card — then chat directly over your shared network, or through a relay when you're apart."
+            )
+            NavigationLink(value: "add-contact") {
+                Label("Add a contact", systemImage: "qrcode.viewfinder")
+            }
+            .buttonStyle(PrimaryButtonStyle())
+            .padding(.horizontal, Theme.Space.xl)
+            .padding(.bottom, Theme.Space.xxl)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var conversationList: some View {
+        VStack(spacing: 0) {
+            searchBar
+                .padding(.horizontal, Theme.Space.md)
+                .padding(.bottom, Theme.Space.xs)
+
+            List {
+                if messages.relayState != .connected && messages.relayState != .idle {
+                    ConnectionBanner(state: messages.relayState) {
+                        showConnectionSheet = true
+                    }
+                    .listRowInsets(EdgeInsets(top: Theme.Space.xxs, leading: Theme.Space.md, bottom: 0, trailing: Theme.Space.md))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
+
+            if hasQuery && visibleConversations.isEmpty {
+                EmptyStateView(
+                    icon: "magnifyingglass",
+                    title: "No matches",
+                    detail: "No conversations match “\(trimmedQuery)”."
+                )
+                .fixedSize(horizontal: false, vertical: true)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+            } else {
+                if !hasQuery && !store.pendingRequests.isEmpty {
+                    Button {
+                        path.append("requests")
+                    } label: {
+                        MessageRequestsRow(
+                            senderCount: requestSenderCount,
+                            messageCount: store.pendingRequests.count
+                        )
+                    }
+                    .buttonStyle(RowButtonStyle())
+                    .listRowInsets(EdgeInsets(top: 4, leading: Theme.Space.md, bottom: 4, trailing: Theme.Space.md))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
+
+                if !visibleConversations.isEmpty {
+                    Section {
+                        ForEach(visibleConversations) { conv in
+                            Button {
+                                path.append(conv.id)
+                            } label: {
+                                ConversationRow(
+                                    conversation: conv,
+                                    contact: store.contact(routingID: conv.peerRoutingID),
+                                    lastMessage: store.messagesByConv[conv.id]?.last,
+                                    isTyping: messages.typingFrom.contains(conv.peerRoutingID)
+                                )
+                                .padding(.horizontal, Theme.Space.md)
+                                .padding(.vertical, Theme.Space.xs + 2)
+                                .overlay(alignment: .bottom) {
+                                    Hairline(inset: 52 + Theme.Space.md + Theme.Space.md)
+                                }
+                            }
+                            .buttonStyle(RowButtonStyle())
+                            .listRowInsets(EdgeInsets())
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    pendingDelete = conv
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                                Button {
+                                    store.setPinned(convID: conv.id, pinned: !conv.isPinned)
+                                    Haptics.selection()
+                                } label: {
+                                    Label(
+                                        conv.isPinned ? "Unpin" : "Pin",
+                                        systemImage: conv.isPinned ? "pin.slash" : "pin"
+                                    )
+                                }
+                                .tint(Palette.accent)
+                            }
+                            .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                                Button {
+                                    store.setMuted(convID: conv.id, until: conv.isMuted ? 0 : Conversation.mutedForever)
+                                    Haptics.selection()
+                                } label: {
+                                    Label(
+                                        conv.isMuted ? "Unmute" : "Mute",
+                                        systemImage: conv.isMuted ? "bell" : "bell.slash"
+                                    )
+                                }
+                                .tint(Palette.accent)
+                            }
+                        }
+                    }
                 }
             }
         }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(Palette.background)
+            .contentMargins(.top, Theme.Space.xxs, for: .scrollContent)
+        }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: Theme.Space.xs) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Palette.textSecondary)
+            TextField("Search chats", text: $query)
+                .textFieldStyle(.plain)
+                .font(.body)
+                .foregroundStyle(Palette.textPrimary)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .submitLabel(.search)
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.body)
+                        .foregroundStyle(Palette.textTertiary)
+                }
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, Theme.Space.sm)
+        .padding(.vertical, 10)
+        .glassSurface(in: RoundedRectangle(cornerRadius: Theme.Radius.bubble, style: .continuous))
+    }
+
+    private var deleteDialogShown: Binding<Bool> {
+        Binding(
+            get: { pendingDelete != nil },
+            set: { if !$0 { pendingDelete = nil } }
+        )
+    }
+
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var hasQuery: Bool { !trimmedQuery.isEmpty }
+
+    private var requestSenderCount: Int {
+        Set(store.pendingRequests.map(\.senderRoutingID)).count
+    }
+
+    /// Pinned first, then newest activity; ties keep the store's order.
+    private var orderedConversations: [Conversation] {
+        store.conversations
+            .enumerated()
+            .sorted { lhs, rhs in
+                if lhs.element.isPinned != rhs.element.isPinned {
+                    return lhs.element.isPinned
+                }
+                if lhs.element.lastMessageAt != rhs.element.lastMessageAt {
+                    return lhs.element.lastMessageAt > rhs.element.lastMessageAt
+                }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+    }
+
+    private var visibleConversations: [Conversation] {
+        let ordered = orderedConversations
+        guard hasQuery else { return ordered }
+        return ordered.filter(matchesQuery)
+    }
+
+    private func matchesQuery(_ conversation: Conversation) -> Bool {
+        let needle = trimmedQuery
+        if conversation.title.localizedStandardContains(needle) { return true }
+        if let contact = store.contact(routingID: conversation.peerRoutingID),
+           contact.displayName.localizedStandardContains(needle) {
+            return true
+        }
+        if let draft = conversation.draft, draft.localizedStandardContains(needle) { return true }
+        if let last = store.messagesByConv[conversation.id]?.last {
+            if let text = last.text, text.localizedStandardContains(needle) { return true }
+            if let name = last.attachmentMeta?.name, name.localizedStandardContains(needle) { return true }
+        }
+        return false
+    }
+
+    /// A notification tap asked for a thread: push it once, onto a clean path.
+    private func openPendingConversation() {
+        guard let id = app.pendingConversationID else { return }
+        app.pendingConversationID = nil
+        guard store.conversation(id: id) != nil else { return }
+        path = [id]
+    }
+}
+
+/// Entry point to message requests: same silhouette as a conversation row so it
+/// sits in the list without shouting.
+private struct MessageRequestsRow: View {
+    let senderCount: Int
+    let messageCount: Int
+
+    private var subtitle: String {
+        if messageCount == 1 { return "1 message from someone outside your contacts" }
+        if senderCount == 1 { return "1 person outside your contacts" }
+        return "\(senderCount) people outside your contacts"
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: Theme.Space.md) {
+            IconTile(systemImage: "person.crop.circle.badge.questionmark", tint: Palette.accent, size: 48)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Message requests")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(Palette.textPrimary)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.textSecondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: Theme.Space.sm)
+
+            Text("\(senderCount)")
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(Palette.onAccent)
+                .padding(.horizontal, Theme.Space.xs + 2)
+                .padding(.vertical, 3)
+                .background(Palette.accent, in: Capsule())
+        }
+        .padding(.vertical, Theme.Space.xxs)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Message requests, \(subtitle)")
     }
 }
 
 /// One slim, truthful banner: only appears when the relay is down or dialing.
-/// Tap target for the connection sheet (route line lands with the network
-/// docs work); HIG: don't badge or nag when everything is fine.
+/// Tap for the plain-language route sheet.
 struct ConnectionBanner: View {
     let state: RelayConnectionState
+    var onTap: (() -> Void)? = nil
 
     private var content: (text: String, color: Color, icon: String)? {
         switch state {
         case .connected, .idle:
             return nil // nothing to say — say nothing
         case .connecting:
-            return ("Connecting…", Palette.relayed, "antenna.radiowaves.left.and.right")
+            return ("Connecting to your relay…", Palette.relayed, "antenna.radiowaves.left.and.right")
         case let .failed(reason):
-            let label = reason.contains("reconnect") ? reason : "Reconnecting…"
-            return (label, Palette.unreachable, "exclamationmark.triangle")
+            let label = reason.contains("reconnect") ? reason : "Can't reach your relay"
+            return (label, Palette.unreachable, "exclamationmark.triangle.fill")
         }
     }
 
     var body: some View {
         if let content {
-            HStack(spacing: Theme.Space.xs) {
-                Image(systemName: content.icon)
-                    .font(.footnote.weight(.medium))
-                Text(content.text)
-                    .font(.footnote.weight(.medium))
-                Spacer()
+            Button {
+                onTap?()
+            } label: {
+                HStack(spacing: Theme.Space.xs) {
+                    Image(systemName: content.icon)
+                        .font(.footnote.weight(.semibold))
+                    Text(content.text)
+                        .font(.footnote.weight(.medium))
+                    Spacer(minLength: Theme.Space.xs)
+                    if onTap != nil {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .opacity(0.7)
+                    }
+                }
+                .foregroundStyle(content.color)
+                .padding(.horizontal, Theme.Space.md)
+                .padding(.vertical, Theme.Space.xs + 2)
+                .background(content.color.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
+                        .strokeBorder(content.color.opacity(0.18), lineWidth: 0.75)
+                )
             }
-            .foregroundStyle(content.color)
-            .padding(.horizontal, Theme.Space.md)
-            .padding(.vertical, Theme.Space.xs)
-            .background(content.color.opacity(0.10))
+            .buttonStyle(.plain)
+            .disabled(onTap == nil)
+            .accessibilityHint(onTap != nil ? "Shows how messages are being delivered" : "")
         }
     }
 }
@@ -109,31 +386,52 @@ struct ConversationRow: View {
     let lastMessage: Message?
     let isTyping: Bool
 
+    private var displayName: String {
+        contact?.displayName ?? conversation.title
+    }
+
     var body: some View {
         HStack(alignment: .center, spacing: Theme.Space.md) {
-            AvatarView(alias: contact?.alias ?? conversation.title, size: 48)
+            AvatarView(alias: displayName, size: 52, seed: conversation.peerRoutingID)
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(contact?.alias ?? conversation.title)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xxs) {
+                    Text(displayName)
                         .font(.body.weight(.semibold))
                         .foregroundStyle(Palette.textPrimary)
                         .lineLimit(1)
-                    Spacer(minLength: Theme.Space.sm)
+                    if conversation.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Palette.textTertiary)
+                            .accessibilityHidden(true)
+                    }
+                    if conversation.isMuted {
+                        Image(systemName: "bell.slash.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Palette.textTertiary)
+                            .accessibilityHidden(true)
+                    }
+                    Spacer(minLength: Theme.Space.xs)
                     if let time = timestamp {
                         Text(time)
                             .font(.footnote.monospacedDigit())
-                            .foregroundStyle(conversation.unreadCount > 0 ? Palette.accent : Palette.textTertiary)
+                            .foregroundStyle(timestampColor)
                     }
                 }
-                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
+                HStack(alignment: .center, spacing: Theme.Space.xs) {
                     Group {
                         if isTyping {
-                            Text("typing…").italic().foregroundStyle(Palette.accent)
+                            Text("typing…")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Palette.accent)
+                        } else if let draft = draftText {
+                            Text("Draft: ").foregroundStyle(Palette.accent) + Text(draft)
                         } else if let preview {
                             previewLine(preview)
                         } else {
-                            Text("Say hello").foregroundStyle(Palette.textTertiary)
+                            Text("Say hello")
+                                .foregroundStyle(Palette.textTertiary)
                         }
                     }
                     .font(.subheadline)
@@ -141,23 +439,51 @@ struct ConversationRow: View {
                     .lineLimit(1)
                     Spacer(minLength: 0)
                     if conversation.unreadCount > 0 {
-                        Text("\(conversation.unreadCount)")
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(Palette.bubbleOutgoingText)
-                            .padding(.horizontal, Theme.Space.xs + 2)
-                            .padding(.vertical, 2)
-                            .background(Palette.accent, in: Capsule())
+                        Text(conversation.unreadCount > 99 ? "99+" : "\(conversation.unreadCount)")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(unreadBadgeColor == Palette.textTertiary ? Palette.surface : Palette.onAccent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(unreadBadgeColor, in: Capsule())
+                            .accessibilityLabel("\(conversation.unreadCount) unread")
                     }
                 }
             }
         }
-        .padding(.vertical, 2)
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(contact?.alias ?? conversation.title), \(isTyping ? "typing" : previewAccessibility ?? "no messages yet")\(unreadLabel)")
+        .accessibilityLabel(accessibilityLabel)
     }
 
-    private var unreadLabel: String {
-        conversation.unreadCount > 0 ? ", \(conversation.unreadCount) unread" : ""
+    private var timestampColor: Color {
+        conversation.unreadCount > 0 && !conversation.isMuted ? Palette.accent : Palette.textTertiary
+    }
+
+    private var unreadBadgeColor: Color {
+        conversation.isMuted ? Palette.textTertiary : Palette.accent
+    }
+
+    private var draftText: String? {
+        guard let draft = conversation.draft?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !draft.isEmpty else { return nil }
+        return draft
+    }
+
+    private var accessibilityLabel: String {
+        var description = displayName
+        if conversation.isPinned { description += ", pinned" }
+        if conversation.isMuted { description += ", muted" }
+        if isTyping {
+            description += ", typing"
+        } else if let draft = draftText {
+            description += ", Draft: \(draft)"
+        } else {
+            description += ", \(previewAccessibility ?? "no messages yet")"
+        }
+        if conversation.unreadCount > 0 {
+            description += ", \(conversation.unreadCount) unread"
+        }
+        return description
     }
 
     private var previewAccessibility: String? {
@@ -167,7 +493,8 @@ struct ConversationRow: View {
 
     private enum Preview {
         case text(String)
-        case photo
+        /// `label` ("Photo", "Video", "Voice note", "Attachment") + SF Symbol.
+        case attachment(label: String, systemImage: String)
         case call(String)
         case failed
     }
@@ -176,7 +503,7 @@ struct ConversationRow: View {
         guard let preview else { return nil }
         switch preview {
         case let .text(s): return s
-        case .photo: return "Photo"
+        case let .attachment(label, _): return label
         case let .call(s): return s
         case .failed: return "Not sent"
         }
@@ -194,7 +521,13 @@ struct ConversationRow: View {
             }
         }
         if lastMessage.isOutgoing, lastMessage.deliveryState == .failed { return .failed }
-        if lastMessage.kind == .attachment { return .photo }
+        if lastMessage.kind == .attachment {
+            let mime = lastMessage.attachmentMeta?.mimeType.lowercased() ?? ""
+            if mime.hasPrefix("audio/") { return .attachment(label: "Voice note", systemImage: "waveform") }
+            if mime.hasPrefix("video/") { return .attachment(label: "Video", systemImage: "video.fill") }
+            if mime.hasPrefix("image/") { return .attachment(label: "Photo", systemImage: "photo.fill") }
+            return .attachment(label: "Attachment", systemImage: "paperclip")
+        }
         if let text = lastMessage.text, !text.isEmpty { return .text(text) }
         return nil
     }
@@ -204,13 +537,27 @@ struct ConversationRow: View {
         switch preview {
         case let .text(text):
             Text((lastMessage?.isOutgoing ?? false) ? "You: \(text)" : text)
-        case .photo:
-            Label((lastMessage?.isOutgoing ?? false) ? "You: Photo" : "Photo", systemImage: "photo")
+        case let .attachment(label, systemImage):
+            HStack(spacing: 3) {
+                Image(systemName: systemImage)
+                    .font(.caption2.weight(.semibold))
+                Text((lastMessage?.isOutgoing ?? false) ? "You: \(label)" : label)
+            }
         case let .call(summary):
-            Label(summary, systemImage: lastMessage?.callLog?.video == true ? "video" : "phone")
+            HStack(spacing: 3) {
+                Image(systemName: lastMessage?.callLog?.video == true ? "video.fill" : "phone.fill")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(lastMessage?.callLog?.state == .completed ? Palette.textSecondary : Palette.unreachable)
+                Text(summary)
+                    .foregroundStyle(lastMessage?.callLog?.state == .completed ? Palette.textSecondary : Palette.unreachable)
+            }
         case .failed:
-            Label("Not sent", systemImage: "exclamationmark.circle.fill")
-                .foregroundStyle(Palette.unreachable)
+            HStack(spacing: 3) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.caption2.weight(.semibold))
+                Text("Not sent")
+            }
+            .foregroundStyle(Palette.unreachable)
         }
     }
 
@@ -225,23 +572,5 @@ struct ConversationRow: View {
             return "Yesterday"
         }
         return date.formatted(date: .abbreviated, time: .omitted)
-    }
-}
-
-/// Identity avatar: initial on a soft accent disc. No photos stored (privacy).
-struct AvatarView: View {
-    let alias: String
-    var size: CGFloat = 44
-
-    var body: some View {
-        Circle()
-            .fill(Palette.accentSoft)
-            .frame(width: size, height: size)
-            .overlay(
-                Text(String(alias.first.map { String($0) } ?? "?").uppercased())
-                    .font(.system(size: size * 0.4, weight: .semibold))
-                    .foregroundStyle(Palette.accent)
-            )
-            .accessibilityHidden(true)
     }
 }
