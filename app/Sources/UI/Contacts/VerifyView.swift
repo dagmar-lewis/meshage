@@ -175,7 +175,7 @@ struct VerifyView: View {
 
     private func safetyNumber(for contact: Contact) -> String {
         guard let peer = contact.identity else { return "" }
-        return SafetyNumber.compute(my: identity.bundle, peer: peer)
+        return SafetyNumber.compute(my: identity.accountBundle, peer: peer)
     }
 
     private func mediumDate(_ date: Date) -> String {

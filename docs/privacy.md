@@ -16,6 +16,10 @@ The App Store privacy label is **Data Not Collected**.
   Enclave on supported devices; non-exportable).
 - Your contacts, message history, media, drafts, reactions, call history,
   verification state, themes and settings — all in the app's local storage.
+- If you link a device, each device has its own local keys and stores the
+  primary-signed delegation binding it to your account. Delegations and the
+  contact list are shared device-to-device end to end; nothing is uploaded to
+  us.
 - Your App Lock preference (Face ID / passcode gate) and app-switcher cover.
 
 None of this is uploaded to us. If you delete the app, it is gone.

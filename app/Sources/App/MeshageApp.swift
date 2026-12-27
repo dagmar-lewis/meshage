@@ -137,8 +137,10 @@ final class AppEnvironment: ObservableObject {
         debugOnboardIfNeeded()
         messages.start()
         push.registerVoIP()
-        // Cache the routing ID for push registration.
-        UserDefaults.standard.set(identity.routingID, forKey: "identity.routingID")
+        // Cache the account routing ID for push registration (relays address
+        // pushes to the account identity; every linked device binds its token
+        // to it).
+        UserDefaults.standard.set(identity.accountRoutingID, forKey: "identity.routingID")
         debugSendIfRequested()
     }
 

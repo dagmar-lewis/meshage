@@ -38,6 +38,22 @@ struct Contact: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
     /// Every relay URL the contact's card advertised, primary first (JSON
     /// array; `relayURL` stays the primary for older rows).
     var relayURLsJSON: String
+    /// The contact's linked devices (JSON array of `LinkedDevice`), each
+    /// authorized by a `DeviceDelegation` signed by the contact's primary key.
+    var devicesJSON: String
+
+    /// Decoded linked devices (excluding the primary device, which is the
+    /// contact itself).
+    var linkedDevices: [LinkedDevice] {
+        get {
+            guard let data = devicesJSON.data(using: .utf8) else { return [] }
+            return (try? JSONDecoder().decode([LinkedDevice].self, from: data)) ?? []
+        }
+        set {
+            let data = (try? JSONEncoder().encode(newValue)) ?? Data()
+            devicesJSON = String(data: data, encoding: .utf8) ?? "[]"
+        }
+    }
 
     /// The name shown in lists and bubbles.
     var displayName: String {
@@ -98,7 +114,8 @@ struct Contact: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
         capsJSON: String = "[]",
         verifiedAt: Double = 0,
         bio: String? = nil,
-        relayURLsJSON: String = "[]"
+        relayURLsJSON: String = "[]",
+        devicesJSON: String = "[]"
     ) {
         self.routingID = routingID
         self.bundle = bundle
@@ -107,6 +124,7 @@ struct Contact: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
         self.customAlias = customAlias
         self.relayURL = relayURL
         self.relayURLsJSON = relayURLsJSON
+        self.devicesJSON = devicesJSON
         self.endpointsJSON = endpointsJSON
         self.tailscaleInvite = tailscaleInvite
         self.isBlocked = isBlocked
@@ -131,7 +149,38 @@ struct Contact: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
         static let capsJSON = Column(CodingKeys.capsJSON)
         static let verifiedAt = Column(CodingKeys.verifiedAt)
         static let relayURLsJSON = Column(CodingKeys.relayURLsJSON)
+        static let devicesJSON = Column(CodingKeys.devicesJSON)
     }
+}
+
+/// One linked device of a contact (or of our own account): its own identity
+/// bundle plus the primary-signed delegation that authorizes it.
+struct LinkedDevice: Codable, Equatable, Hashable, Sendable, Identifiable {
+    /// Device routing ID (hex fingerprint of `bundle`).
+    var routingID: String
+    /// Device identity bundle (base64).
+    var bundle: String
+    var label: String
+    /// Primary's signed authorization. Nil only for legacy/synced entries
+    /// without proof (not used for fan-out authorization).
+    var delegation: DeviceDelegation?
+
+    var id: String { routingID }
+    var identity: IdentityPublicBundle? { IdentityPublicBundle(base64: bundle) }
+}
+
+/// One device of our own account (primary or linked), persisted in settings.
+struct AccountDevice: Codable, Equatable, Identifiable, Sendable {
+    var routingID: String
+    /// Device identity bundle (base64).
+    var bundle: String
+    var label: String
+    /// Nil for the primary device itself; set for linked devices.
+    var delegation: DeviceDelegation?
+    var isPrimary: Bool
+
+    var id: String { routingID }
+    var identity: IdentityPublicBundle? { IdentityPublicBundle(base64: bundle) }
 }
 
 /// One member of a fan-out group, persisted on the group conversation as JSON.
@@ -142,9 +191,14 @@ struct GroupMember: Codable, Equatable, Hashable, Sendable, Identifiable {
     var bundle: String
     /// Preferred relay URL from the member's card, when known.
     var relay: String?
+    /// The member's linked devices (delegations signed by their primary).
+    /// Optional for rows written before linked devices existed.
+    var devices: [DeviceDelegation]?
 
     var id: String { routingID }
     var identity: IdentityPublicBundle? { IdentityPublicBundle(base64: bundle) }
+    /// Linked-device delegations, defaulting to none for legacy rows.
+    var deviceDelegations: [DeviceDelegation] { devices ?? [] }
 }
 
 /// One fan-out copy of a group message (or group control payload): which
@@ -342,11 +396,17 @@ struct Message: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
     /// When this row should be purged locally (disappearing messages).
     var expiresAt: Double?
     /// Envelope id this row arrived under when it differs from `id` (fan-out
-    /// group copies: `id` is the stable group message id shared by every
-    /// member, `wireID` is this device's copy). Nil for 1:1 messages.
+    /// copies: `id` is the stable shared message id, `wireID` is this device's
+    /// copy). Nil for legacy 1:1 messages.
     var wireID: String?
+    /// Device routing id that actually sent/received this row when it differs
+    /// from the account routing id in `senderRoutingID` (linked-device
+    /// fan-out). Receipts for incoming rows are addressed to this device.
+    var senderDeviceRoutingID: String?
 
     var isOutgoing: Bool { direction == "out" }
+    /// Device to address receipts for this row to (defaults to the sender).
+    var receiptDeviceRoutingID: String { senderDeviceRoutingID ?? senderRoutingID }
     var deliveryState: MessageDeliveryState? { MessageDeliveryState(rawValue: state) }
     var attachmentMeta: AttachmentMeta? {
         attachmentJSON.flatMap { Data($0.utf8) }.flatMap { try? JSONDecoder().decode(AttachmentMeta.self, from: $0) }
@@ -372,7 +432,8 @@ struct Message: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
         editedAt: Double? = nil,
         deletedAt: Double? = nil,
         expiresAt: Double? = nil,
-        wireID: String? = nil
+        wireID: String? = nil,
+        senderDeviceRoutingID: String? = nil
     ) {
         self.id = id
         self.conv = conv
@@ -391,6 +452,7 @@ struct Message: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
         self.deletedAt = deletedAt
         self.expiresAt = expiresAt
         self.wireID = wireID
+        self.senderDeviceRoutingID = senderDeviceRoutingID
     }
 
     enum Columns {
@@ -411,6 +473,7 @@ struct Message: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
         static let deletedAt = Column(CodingKeys.deletedAt)
         static let expiresAt = Column(CodingKeys.expiresAt)
         static let wireID = Column(CodingKeys.wireID)
+        static let senderDeviceRoutingID = Column(CodingKeys.senderDeviceRoutingID)
     }
 }
 

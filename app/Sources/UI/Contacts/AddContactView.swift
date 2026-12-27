@@ -201,7 +201,10 @@ struct AddContactView: View {
             status = .added(contact.alias)
             Haptics.contactAdded()
             // Short-link cards fetch endpoints later; publish ours right away.
-            Task { await messages.publishEndpoints(myEndpoints()) }
+            Task {
+                await messages.publishEndpoints(myEndpoints())
+                await messages.syncContactsToOwnDevices()
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { dismiss() }
         } else {
             status = .error("Card was valid but couldn't be saved.")

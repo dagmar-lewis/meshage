@@ -14,6 +14,7 @@ struct OnboardingView: View {
     @State private var relay = ""
     @State private var isCreating = false
     @State private var error: String?
+    @State private var showLinkDevice = false
 
     var body: some View {
         ScrollView {
@@ -31,6 +32,14 @@ struct OnboardingView: View {
                     }
                 }
                 .animation(reduceMotion ? nil : Theme.Motion.defaultSpring, value: step)
+
+                Button {
+                    showLinkDevice = true
+                } label: {
+                    Label("Link to an existing device", systemImage: "ipad.and.iphone")
+                }
+                .buttonStyle(SecondaryButtonStyle())
+                .padding(.top, Theme.Space.xs)
             }
             .padding(.horizontal, Theme.Space.lg)
             .padding(.top, Theme.Space.lg)
@@ -40,6 +49,9 @@ struct OnboardingView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .background(Palette.background.ignoresSafeArea())
+        .sheet(isPresented: $showLinkDevice) {
+            LinkDeviceView()
+        }
     }
 
     private func stepTransition(forward: Bool) -> AnyTransition {

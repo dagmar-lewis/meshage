@@ -190,7 +190,7 @@ final class IdentityManager: ObservableObject {
             ordered.append(url)
         }
         return ContactCard(
-            pub: bundle.base64,
+            pub: accountBundle.base64,
             alias: alias.isEmpty ? "Anonymous" : alias,
             relay: relayURL ?? ordered.first,
             endpoints: endpoints,
@@ -204,6 +204,73 @@ final class IdentityManager: ObservableObject {
     /// so both peers derive identical per-direction chains.
     func session(with peer: IdentityPublicBundle, context senderRoutingID: String) throws -> PairwiseSession {
         try agreementSource.makeSession(with: peer, context: senderRoutingID)
+    }
+
+    // MARK: Linked devices (multi-device)
+
+    /// UserDefaults keys holding the linked-account binding on a companion
+    /// device. Absent on the primary device (account == this device).
+    static let primaryBundleKey = "account.primaryBundle"
+    static let delegationKey = "account.delegation"
+
+    var isLinkedDevice: Bool {
+        UserDefaults.standard.string(forKey: Self.primaryBundleKey) != nil
+    }
+
+    var accountBundle: IdentityPublicBundle {
+        if let raw = UserDefaults.standard.string(forKey: Self.primaryBundleKey),
+           let primary = IdentityPublicBundle(base64: raw) {
+            return primary
+        }
+        return bundle
+    }
+
+    var accountRoutingID: String {
+        Fingerprint.routingID(for: accountBundle)
+    }
+
+    var ownDelegation: DeviceDelegation? {
+        guard let raw = UserDefaults.standard.string(forKey: Self.delegationKey),
+              let data = raw.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(DeviceDelegation.self, from: data)
+    }
+
+    func installLinkedAccount(primaryBundle: IdentityPublicBundle, delegation: DeviceDelegation, alias: String, bio: String) {
+        installWelcome(primaryBundle: primaryBundle, delegation: delegation, alias: alias, bio: bio)
+    }
+
+    func resetLinkedAccount() async {
+        await resetToFreshIdentity()
+    }
+
+    /// Install the account state a primary sent in its `device-link` welcome:
+    /// this device keeps its own keys and becomes a delegated companion of
+    /// `primaryBundle`. Sets alias/bio (which marks the app onboarded).
+    func installWelcome(primaryBundle: IdentityPublicBundle, delegation: DeviceDelegation, alias: String, bio: String) {
+        guard delegation.verify(),
+              delegation.device == bundle.base64,
+              delegation.primary == primaryBundle.base64 else {
+            return
+        }
+        UserDefaults.standard.set(primaryBundle.base64, forKey: Self.primaryBundleKey)
+        if let data = try? JSONEncoder().encode(delegation), let raw = String(data: data, encoding: .utf8) {
+            UserDefaults.standard.set(raw, forKey: Self.delegationKey)
+        }
+        self.bio = bio
+        self.alias = alias
+    }
+
+    /// Remove the linked-account binding and replace this device's keys with a
+    /// fresh identity, returning the app to onboarding. Used by "Unlink this
+    /// device" (the primary keeps the account; contacts still have it).
+    func resetToFreshIdentity() async {
+        UserDefaults.standard.removeObject(forKey: Self.primaryBundleKey)
+        UserDefaults.standard.removeObject(forKey: Self.delegationKey)
+        if let prepared = try? await prepareIdentity() {
+            installIdentity(prepared.material, alias: "")
+        }
+        bio = ""
+        alias = ""
     }
 
     // MARK: Load / restore

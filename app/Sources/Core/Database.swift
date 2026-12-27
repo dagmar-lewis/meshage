@@ -190,6 +190,20 @@ final class AppDatabase: Sendable {
             try db.create(indexOn: "conversation", columns: ["groupID"])
         }
 
+        // v7: linked devices (multi-device).
+        // - contact.devicesJSON: delegated device bundles authorized by the
+        //   contact's primary identity (JSON array of LinkedDevice).
+        // - message.senderDeviceRoutingID: the specific device that sent or
+        //   received a copy, when it differs from the account routing id.
+        migrator.registerMigration("v7") { db in
+            try db.alter(table: "contact") { t in
+                t.add(column: "devicesJSON", .text).notNull().defaults(to: "[]")
+            }
+            try db.alter(table: "message") { t in
+                t.add(column: "senderDeviceRoutingID", .text)
+            }
+        }
+
         return migrator
     }
 }

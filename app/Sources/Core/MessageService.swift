@@ -86,6 +86,9 @@ final class MessageService: ObservableObject {
     @Published private(set) var relayState: RelayConnectionState = .idle
     @Published private(set) var reachability: [String: ReachabilityState] = [:]
     @Published private(set) var typingFrom: Set<String> = []
+    /// A new device asking this (primary) device to be linked; shown for
+    /// approval in the UI. Nil when nothing is pending.
+    @Published var pendingDeviceLinkRequest: PendingDeviceLinkRequest?
 
     /// Our inbox relay — the device is registered on it and listens to it.
     /// Call signaling and push tokens go through this one.
@@ -159,7 +162,42 @@ final class MessageService: ObservableObject {
     /// Live-only typing frames are rate-limited per identity on the relay.
     private static let typingThrottle: TimeInterval = 2.5
 
+    /// This device's own routing ID (the key its envelopes are signed with
+    /// and pairwise ratchet contexts are derived from). Equals the account
+    /// routing ID on the primary device; differs on a linked companion device.
+    private var myDeviceRoutingID: String { identity.routingID }
+    /// The account (primary) routing ID — what contacts know as "us" and what
+    /// conversation rows are keyed by.
+    private var myAccountRoutingID: String { identity.accountRoutingID }
+    /// Back-compat alias used by legacy single-device paths: the device
+    /// routing ID (ratchet contexts / envelope sender).
     private var myRoutingID: String { identity.routingID }
+
+    /// All devices of our own account (primary + linked), from settings.
+    func ownDevices() -> [AccountDevice] { store.accountDevices() }
+
+    /// Our other devices (excluding this one) — self-sync copy targets.
+    func ownOtherDevices() -> [AccountDevice] {
+        ownDevices().filter { $0.routingID != myDeviceRoutingID && $0.identity != nil }
+    }
+
+    /// Relay URLs of our account, primary first (for routing self-sync copies
+    /// and for bootstrapping a new linked device).
+    private func accountRelayURLs() -> [String] {
+        var out: [String] = []
+        if let home = homeRelayURL { out.append(home) }
+        for backup in Self.backupRelayURLs(store: store) where !out.contains(backup) {
+            out.append(backup)
+        }
+        return out
+    }
+
+    /// True when 1:1 sends to `contact` must fan out to multiple devices
+    /// (the contact has linked devices, this device is linked, or we have
+    /// linked devices that need self-sync copies).
+    private func needsDeviceFanout(_ contact: Contact) -> Bool {
+        !contact.linkedDevices.isEmpty || identity.isLinkedDevice || !ownOtherDevices().isEmpty
+    }
 
     /// Relay-time "now" in ms: the local clock corrected by the home relay's
     /// offset, so timestamps agree across devices with skewed clocks.
@@ -543,11 +581,19 @@ final class MessageService: ObservableObject {
     // MARK: Send
 
     func send(convID: String, text: String, replyTo: String? = nil) async {
-        if store.conversation(id: convID)?.isGroup == true {
-            var payload = InnerPayload(text: text)
-            payload.replyTo = replyTo
-            await sendGroupPayload(payload, kind: .text, convID: convID, text: text, attachmentJSON: nil)
-            return
+        if let conv = store.conversation(id: convID) {
+            if conv.isGroup {
+                var payload = InnerPayload(text: text)
+                payload.replyTo = replyTo
+                await sendGroupPayload(payload, kind: .text, convID: convID, text: text, attachmentJSON: nil)
+                return
+            }
+            if let contact = store.contact(routingID: conv.peerRoutingID), needsDeviceFanout(contact) {
+                var payload = InnerPayload(text: text)
+                payload.replyTo = replyTo
+                await sendPayloadFanout(payload, kind: .text, convID: convID, text: text, attachmentJSON: nil)
+                return
+            }
         }
         var payload = InnerPayload(text: text)
         payload.replyTo = replyTo
@@ -574,6 +620,13 @@ final class MessageService: ObservableObject {
               let contact = store.contact(routingID: conv.peerRoutingID),
               let peerBundle = contact.identity,
               !contact.isBlocked else { return }
+        if needsDeviceFanout(contact) {
+            await sendAttachmentFanout(
+                convID: convID, contact: contact, data: data, name: name,
+                mimeType: mimeType, caption: caption, durationMs: durationMs, replyTo: replyTo
+            )
+            return
+        }
 
         // Lowercase: the relay's blob store validates canonical lowercase UUIDs
         // (`BlobStore.isValidID`) — `UUID().uuidString` is UPPERCASE on Apple
@@ -609,7 +662,7 @@ final class MessageService: ObservableObject {
             message: Message(
                 id: placeholderID,
                 conv: convID,
-                senderRoutingID: myRoutingID,
+                senderRoutingID: myAccountRoutingID,
                 seq: 0, // real seq allocated after the upload/chunks (ratchet order preserved)
                 ts: now * 1000,
                 kind: .attachment,
@@ -705,7 +758,7 @@ final class MessageService: ObservableObject {
         let message = Message(
             id: envelope.id,
             conv: convID,
-            senderRoutingID: myRoutingID,
+            senderRoutingID: myAccountRoutingID,
             seq: envelope.seq ?? 0,
             ts: Double(envelope.ts ?? 0),
             kind: kind,
@@ -739,6 +792,13 @@ final class MessageService: ObservableObject {
     /// path as a message.
     @discardableResult
     private func sendControl(_ payload: InnerPayload, convID: String, contactOverride: Contact? = nil) async -> QueuedEnvelope? {
+        if let conv = store.conversation(id: convID), !conv.isGroup {
+            let contact = contactOverride ?? store.contact(routingID: conv.peerRoutingID)
+            if let contact, needsDeviceFanout(contact) {
+                await sendControlFanout(payload, convID: convID, contact: contact)
+                return nil
+            }
+        }
         guard let queued = enqueuePayload(payload, convID: convID, contactOverride: contactOverride),
               let data = try? queued.envelope.encoded() else { return nil }
         store.commitOutgoingControl(
@@ -771,9 +831,10 @@ final class MessageService: ObservableObject {
     /// Add (non-empty `emoji`) or remove a reaction to any message in the thread.
     func sendReaction(to messageID: String, emoji: String, convID: String) async {
         let payload = InnerPayload(reaction: ReactionPayload(messageID: messageID, emoji: emoji))
+        // Apply locally right away too, so our own reaction shows instantly
+        // (our reactions are attributed to the account identity, not device).
+        store.setReaction(messageID: messageID, senderRoutingID: myAccountRoutingID, emoji: emoji, ts: Double(nowMs))
         if store.conversation(id: convID)?.isGroup == true {
-            // Apply locally right away too, so our own reaction shows instantly.
-            store.setReaction(messageID: messageID, senderRoutingID: myRoutingID, emoji: emoji, ts: Double(nowMs))
             await sendGroupControl(payload, convID: convID)
             return
         }
@@ -934,7 +995,7 @@ final class MessageService: ObservableObject {
         // shared group id instead, which every member's device can resolve.
         let preview = PushPreviewCodec.make(
             id: envelopeID, sender: identity.alias.isEmpty ? "Meshage" : identity.alias,
-            conv: previewConv ?? myRoutingID, kind: kind, text: payload.text
+            conv: previewConv ?? myAccountRoutingID, kind: kind, text: payload.text
         )
         return try? PushPreviewCodec.seal(preview, to: peer, keystore: identity.keystore)
     }
@@ -1308,6 +1369,131 @@ final class MessageService: ObservableObject {
         case replay
     }
 
+    /// A sender (envelope signer) resolved to the account identity contacts
+    /// know. `deviceRoutingID` is the actual sending device; `accountRoutingID`
+    /// is the primary account (equal for primary devices; differs for linked
+    /// devices and own-device self-sync copies).
+    private struct ResolvedSender {
+        let deviceRoutingID: String
+        let accountRoutingID: String
+        let bundle: IdentityPublicBundle
+        /// Primary contact record (for primary senders), synthesized device
+        /// contact (for a contact's linked device), or nil (group member
+        /// device / own device).
+        let contact: Contact?
+        let isOwnDevice: Bool
+    }
+
+    /// Resolve an envelope signer device to its account identity.
+    private func resolveSender(deviceRoutingID: String, bundle: IdentityPublicBundle) -> ResolvedSender? {
+        if deviceRoutingID == myDeviceRoutingID || ownDevices().contains(where: { $0.routingID == deviceRoutingID }) {
+            return ResolvedSender(
+                deviceRoutingID: deviceRoutingID,
+                accountRoutingID: myAccountRoutingID,
+                bundle: bundle,
+                contact: nil,
+                isOwnDevice: true
+            )
+        }
+        if let contact = store.contact(routingID: deviceRoutingID) {
+            return ResolvedSender(
+                deviceRoutingID: deviceRoutingID,
+                accountRoutingID: contact.routingID,
+                bundle: bundle,
+                contact: contact,
+                isOwnDevice: false
+            )
+        }
+        if let owner = store.contactOwningDevice(deviceRoutingID: deviceRoutingID),
+           let deviceContact = store.deviceContact(deviceRoutingID: deviceRoutingID) {
+            return ResolvedSender(
+                deviceRoutingID: deviceRoutingID,
+                accountRoutingID: owner.routingID,
+                bundle: bundle,
+                contact: deviceContact,
+                isOwnDevice: false
+            )
+        }
+        // Primary identity of a group member who is not in the contact list.
+        if store.memberContact(routingID: deviceRoutingID) != nil {
+            return ResolvedSender(
+                deviceRoutingID: deviceRoutingID,
+                accountRoutingID: deviceRoutingID,
+                bundle: bundle,
+                contact: nil,
+                isOwnDevice: false
+            )
+        }
+        if let (_, member) = store.groupMemberOwningDevice(deviceRoutingID: deviceRoutingID) {
+            return ResolvedSender(
+                deviceRoutingID: deviceRoutingID,
+                accountRoutingID: member.routingID,
+                bundle: bundle,
+                contact: nil,
+                isOwnDevice: false
+            )
+        }
+        return nil
+    }
+
+    /// Contact record addressed for receipts to `sender`'s device (a contact's
+    /// primary or linked device, a group member's device).
+    private func receiptContact(for sender: ResolvedSender) -> Contact? {
+        if let contact = sender.contact { return contact }
+        if sender.isOwnDevice { return nil }
+        let base = store.memberContact(routingID: sender.accountRoutingID)
+        if sender.deviceRoutingID == sender.accountRoutingID { return base }
+        guard let base else { return nil }
+        return Contact(
+            routingID: sender.deviceRoutingID,
+            bundle: sender.bundle.base64,
+            alias: base.alias,
+            relayURL: base.relayURL,
+            endpointsJSON: "[]",
+            tailscaleInvite: nil,
+            isBlocked: base.isBlocked,
+            addedAt: base.addedAt,
+            capsJSON: base.capsJSON,
+            relayURLsJSON: base.relayURLsJSON
+        )
+    }
+
+    /// Receipt contact for a raw device routing id (used when sending read
+    /// receipts grouped by the device that sent each message).
+    private func receiptContact(deviceRoutingID: String, accountRoutingID: String? = nil) -> Contact? {
+        if let contact = store.contact(routingID: deviceRoutingID) { return contact }
+        if let device = store.deviceContact(deviceRoutingID: deviceRoutingID) { return device }
+        if let account = accountRoutingID, account != deviceRoutingID,
+           let member = store.memberContact(routingID: account) {
+            return Contact(
+                routingID: deviceRoutingID,
+                bundle: member.bundle,
+                alias: member.alias,
+                relayURL: member.relayURL,
+                endpointsJSON: "[]",
+                tailscaleInvite: nil,
+                isBlocked: member.isBlocked,
+                addedAt: member.addedAt,
+                capsJSON: member.capsJSON,
+                relayURLsJSON: member.relayURLsJSON
+            )
+        }
+        if let (_, member) = store.groupMemberOwningDevice(deviceRoutingID: deviceRoutingID),
+           let delegation = member.deviceDelegations.first(where: { $0.deviceRoutingID == deviceRoutingID }) {
+            return Contact(
+                routingID: deviceRoutingID,
+                bundle: delegation.device,
+                alias: member.alias,
+                relayURL: member.relay,
+                endpointsJSON: "[]",
+                tailscaleInvite: nil,
+                isBlocked: false,
+                addedAt: 0
+            )
+        }
+        return store.memberContact(routingID: deviceRoutingID)
+    }
+
     func handleIncoming(_ envelope: Envelope, via: IncomingVia) async {
         // Transport acks are unsigned by design: a peer acks an envelope id
         // over a direct link whose both ends the pinned handshake already
@@ -1330,49 +1516,49 @@ final class MessageService: ObservableObject {
             return
         }
         let senderRoutingID = senderFp.hexString
-        let contact = store.contact(routingID: senderRoutingID)
+        let resolved = resolveSender(deviceRoutingID: senderRoutingID, bundle: senderBundle)
 
         switch envelope.type {
         case .msg:
-            // 2. Block list (App Store 1.2 scope, PLAN §9): blocked senders
-            //    get no storage, no surface. Over the relay the copy is acked
-            //    so it stops coming back; the relay-side blocklist drops the
-            //    next one at the door.
-            //    A sender who is not a contact but shares a group with us is a
-            //    known group member: accept their group payloads (and create
-            //    the hidden pairwise ratchet row they ride on).
-            let resolvedContact: Contact?
-            if let contact {
-                resolvedContact = contact
-            } else if let member = store.memberContact(routingID: senderRoutingID) {
-                _ = store.ensureRatchetConversation(peerRoutingID: senderRoutingID)
-                resolvedContact = member
-            } else {
-                resolvedContact = nil
-            }
             let handled: Bool
-            if let resolvedContact, !resolvedContact.isBlocked {
-                handled = await handleContentEnvelope(envelope, senderBundle: senderBundle, senderRoutingID: senderRoutingID, contact: resolvedContact)
-            } else if resolvedContact == nil {
-                handled = await handleUnknownSender(envelope, senderBundle: senderBundle, senderRoutingID: senderRoutingID)
-            } else {
-                handled = true
-                if case .relay = via {
-                    try? await relayClient?.sendRelayAck([envelope.id])
+            if let resolved {
+                if resolved.isOwnDevice {
+                    // Self-sync copy from our own linked device (or a control
+                    // payload the primary sent to this device). Rides a hidden
+                    // ratchet row keyed by that device's routing id.
+                    _ = store.ensureRatchetConversation(peerRoutingID: senderRoutingID)
+                    handled = await handleContentEnvelope(envelope, sender: resolved)
+                } else if let contact = resolved.contact, contact.isBlocked {
+                    // Blocked senders (or blocked contacts' linked devices) get
+                    // no storage, no surface; ack over the relay so the copy
+                    // stops coming back.
+                    if case .relay = via {
+                        try? await relayClient?.sendRelayAck([envelope.id])
+                    }
+                    return
+                } else {
+                    // Primary contact (visible 1:1 conv doubles as its ratchet
+                    // row) or a linked device / group-member device (hidden
+                    // ratchet row keyed by that device's routing id).
+                    _ = store.ensureRatchetConversation(peerRoutingID: senderRoutingID)
+                    handled = await handleContentEnvelope(envelope, sender: resolved)
                 }
-                return
+            } else {
+                handled = await handleUnknownSender(envelope, senderBundle: senderBundle, senderRoutingID: senderRoutingID)
             }
             // 3. Ack only after the local commit decision is made — an
             //    unacked envelope is redelivered by the next fetch, a
             //    prematurely acked one is gone forever (PLAN-v5 §4.2/R8).
             if handled { await ackConsumed(envelope, via: via) }
         case .endpoints:
-            guard let contact, !contact.isBlocked else { return }
-            if await handleContentEnvelope(envelope, senderBundle: senderBundle, senderRoutingID: senderRoutingID, contact: contact) {
+            guard let resolved, !resolved.isOwnDevice, let contact = resolved.contact, !contact.isBlocked else { return }
+            if await handleContentEnvelope(envelope, sender: resolved) {
                 await ackConsumed(envelope, via: via)
             }
         case .call:
-            await handleCallEnvelope(envelope, senderBundle: senderBundle, senderRoutingID: senderRoutingID)
+            if let resolved, !resolved.isOwnDevice, resolved.contact?.isBlocked != true {
+                await handleCallEnvelope(envelope, senderBundle: senderBundle, senderRoutingID: resolved.accountRoutingID)
+            }
             // Call signaling is ephemeral and has no redelivery value (a
             // dropped offer is stale anyway) — ack or the inbox would keep it
             // queued and re-stream it on every reconnect forever.
@@ -1380,10 +1566,17 @@ final class MessageService: ObservableObject {
         case .ack:
             handleDirectAck(envelope)
         case .receipt:
-            await handleReceiptEnvelope(envelope, senderBundle: senderBundle, senderRoutingID: senderRoutingID)
+            if let resolved {
+                await handleReceiptEnvelope(
+                    envelope, senderBundle: senderBundle,
+                    senderRoutingID: senderRoutingID, isOwnDevice: resolved.isOwnDevice
+                )
+            }
             await ackConsumed(envelope, via: via)
         case .typing:
-            showTyping(senderRoutingID)
+            if let resolved, !resolved.isOwnDevice, resolved.contact?.isBlocked != true {
+                showTyping(resolved.accountRoutingID)
+            }
         case .chunk:
             handleChunk(envelope)
             await ackConsumed(envelope, via: via)
@@ -1452,9 +1645,49 @@ final class MessageService: ObservableObject {
         _ envelope: Envelope, senderBundle: IdentityPublicBundle, senderRoutingID: String
     ) async -> Bool {
         guard let body = envelope.body,
-              envelope.seq == 1 || envelope.seq == nil, // only the opening line of a thread starts a request
               let session = try? identity.session(with: senderBundle, context: senderRoutingID),
-              let payload = try? session.openPayload(body, chainKey: session.initialChainKey, aad: try? envelope.headerBytes()),
+              let payload = try? session.openPayload(body, chainKey: session.initialChainKey, aad: try? envelope.headerBytes()) else {
+            return true
+        }
+        // Device linking (multi-device): a new device asks the primary to
+        // authorize it; the primary answers with a `welcome` the new device
+        // accepts while it has a pending outgoing link request.
+        if payload.kind == .deviceLinkRequest, let request = payload.deviceLinkRequest {
+            await handleDeviceLinkRequest(request, senderBundle: senderBundle, senderRoutingID: senderRoutingID)
+            return true
+        }
+        if payload.kind == .deviceLink, let link = payload.deviceLink, link.action == .welcome {
+            await handleDeviceLinkWelcome(link, senderBundle: senderBundle, senderRoutingID: senderRoutingID)
+            return true
+        }
+        // A linked device proves itself on its payloads: if the delegation
+        // verifies against a known contact's (or our own) primary identity,
+        // register the device and replay the envelope through the normal path.
+        if let delegation = payload.deviceDelegation, delegation.verify(),
+           delegation.deviceRoutingID == senderRoutingID,
+           delegation.primaryBundle != nil {
+            let primaryID = delegation.primaryRoutingID
+            if primaryID == myAccountRoutingID {
+                store.addAccountDevice(AccountDevice(
+                    routingID: senderRoutingID, bundle: senderBundle.base64,
+                    label: delegation.label, delegation: delegation, isPrimary: false
+                ))
+                await handleIncoming(envelope, via: .replay)
+                return true
+            }
+            if store.contact(routingID: primaryID) != nil {
+                store.upsertLinkedDevice(
+                    LinkedDevice(routingID: senderRoutingID, bundle: senderBundle.base64, label: delegation.label, delegation: delegation),
+                    forContact: primaryID
+                )
+                await handleIncoming(envelope, via: .replay)
+                return true
+            }
+            return true
+        }
+        // Regular first contact: only the opening line of a thread starts a
+        // message request, and only content kinds are worth staging.
+        guard envelope.seq == 1 || envelope.seq == nil,
               payload.kind == .text || payload.kind == .attachmentMeta,
               let data = try? envelope.encoded() else { return true }
         let preview = payload.kind == .text
@@ -1491,6 +1724,7 @@ final class MessageService: ObservableObject {
                 await handleIncoming(envelope, via: .replay)
             }
         }
+        await syncContactsToOwnDevices()
     }
 
     /// Decline: forget the requests. Nothing reaches the sender.
@@ -1561,11 +1795,16 @@ final class MessageService: ObservableObject {
     /// the key state may still catch up).
     private func handleContentEnvelope(
         _ envelope: Envelope,
-        senderBundle: IdentityPublicBundle,
-        senderRoutingID: String,
-        contact: Contact
+        sender: ResolvedSender
     ) async -> Bool {
-        guard let conv = store.conversation(peerRoutingID: senderRoutingID) else { return true }
+        // Ratchet state lives on the pairwise row keyed by the sending
+        // **device**: the visible 1:1 conv for primary contacts, a hidden row
+        // for linked devices, group-member devices and our own devices.
+        guard let conv = store.conversation(peerRoutingID: sender.deviceRoutingID)
+                ?? store.ensureRatchetConversation(peerRoutingID: sender.deviceRoutingID) else { return true }
+        let senderRoutingID = sender.deviceRoutingID
+        let senderAccountRoutingID = sender.accountRoutingID
+        let senderBundle = sender.bundle
 
         // Dedupe (id) — relays may redeliver; control payloads have no row.
         guard store.message(id: envelope.id) == nil else { return true }
@@ -1574,8 +1813,8 @@ final class MessageService: ObservableObject {
 
         guard let body = envelope.body else { return true }
         // Message bodies ride the per-direction hash ratchet (context = sender
-        // routing ID); endpoint updates use a separate static context so they
-        // never consume ratchet positions.
+        // device routing ID); endpoint updates use a separate static context so
+        // they never consume ratchet positions.
         let session = try? identity.session(
             with: senderBundle,
             context: isEndpointUpdate ? "endpoints/\(senderRoutingID)" : senderRoutingID
@@ -1602,73 +1841,38 @@ final class MessageService: ObservableObject {
         cancelRetryFetch(envelope.id)
         // A bound body opens only with this exact header: proof the peer
         // speaks `aadBody` even if its card predates `caps`.
-        if PairwiseSession.isBoundBody(body) {
-            store.addCapability(Capability.aadBody, to: senderRoutingID)
+        if PairwiseSession.isBoundBody(body), !sender.isOwnDevice {
+            store.addCapability(Capability.aadBody, to: senderAccountRoutingID)
         }
 
         let now = Date().timeIntervalSince1970
         let eventTs = Double(envelope.ts ?? nowMs)
 
-        // Group membership / name sync arrives as a control payload on the
-        // sender's pairwise ratchet: apply it to the group store (creating the
-        // local group thread for a new member) and advance the ratchet only.
-        if payload.kind == .groupInfo, let info = payload.group {
-            var newWatermark = conv.recvSeqWatermark
-            var newChain: Data?
-            if !isEndpointUpdate {
-                let advanced = advanceWatermark(conv: conv, upto: incomingSeq, session: session)
-                newWatermark = advanced.watermark
-                newChain = advanced.chain
-            }
-            _ = try? await store.database.dbWriter.write { db in
-                guard var updated = try Conversation.fetchOne(db, key: conv.id) else { return }
-                if let newChain, updated.recvSeqWatermark == conv.recvSeqWatermark, newWatermark > updated.recvSeqWatermark {
-                    updated.recvSeqWatermark = newWatermark
-                    updated.recvChain = newChain.base64EncodedString()
-                    try updated.save(db)
+        // A linked device proves itself on every payload: register it when
+        // the `device-link` announcement hasn't landed (or we're a fresh
+        // device that hasn't seen it yet).
+        if let delegation = payload.deviceDelegation, delegation.verify(),
+           delegation.deviceRoutingID == senderRoutingID,
+           delegation.primaryRoutingID == senderAccountRoutingID {
+            if sender.isOwnDevice {
+                if !ownDevices().contains(where: { $0.routingID == senderRoutingID }) {
+                    store.addAccountDevice(AccountDevice(
+                        routingID: senderRoutingID, bundle: senderBundle.base64,
+                        label: delegation.label, delegation: delegation, isPrimary: false
+                    ))
                 }
+            } else if store.contact(routingID: senderAccountRoutingID) != nil {
+                store.upsertLinkedDevice(
+                    LinkedDevice(routingID: senderRoutingID, bundle: senderBundle.base64, label: delegation.label, delegation: delegation),
+                    forContact: senderAccountRoutingID
+                )
             }
-            if let applied = store.applyGroupInfo(info, senderRoutingID: senderRoutingID, ts: eventTs) {
-                let senderName = store.memberAlias(routingID: senderRoutingID, in: applied.conversation)
-                if applied.created {
-                    store.appendSystem(
-                        convID: applied.conversation.id, id: "group-add-\(envelope.id)",
-                        text: "\(senderName) added you to “\(applied.conversation.title)”",
-                        incoming: true, ts: eventTs
-                    )
-                } else if applied.changed {
-                    store.appendSystem(
-                        convID: applied.conversation.id, id: "group-update-\(envelope.id)",
-                        text: "\(senderName) updated the group",
-                        incoming: true, ts: eventTs
-                    )
-                }
-            }
-            return true
         }
 
-        // Where does this payload land? Group-scoped payloads (payload.groupID)
-        // go to the group conversation named by that id; everything else stays
-        // in the 1:1 thread with the sender. Ratchet state always lives on the
-        // 1:1 conversation row with the sender.
-        var targetConv = conv
-        var wireID: String? = nil
-        var rowID = envelope.id
-        if let groupID = payload.groupID, !groupID.isEmpty {
-            guard let groupConv = store.groupConversation(groupID: groupID) else {
-                // Group state hasn't reached us (missed group-info): consume the
-                // envelope so the relay stops redelivering it.
-                return true
-            }
-            targetConv = groupConv
-            wireID = envelope.id
-            rowID = payload.groupMessageID ?? envelope.id
-            if store.message(id: rowID) != nil { return true }
-        }
-
-        // Advance the watermark over every position now known, and persist
-        // the message, in one transaction. A late gap message never moves the
-        // watermark past a still-missing position (PLAN-v5 R10).
+        // Advance the watermark over every position now known. A late gap
+        // message never moves the watermark past a still-missing position
+        // (PLAN-v5 R10). Persisted either on its own (control-only branches)
+        // or together with the message row in one transaction below.
         var newWatermark = conv.recvSeqWatermark
         var newChain: Data?
         if !isEndpointUpdate {
@@ -1677,13 +1881,120 @@ final class MessageService: ObservableObject {
             newChain = advanced.chain
         }
 
+        // MARK: Control-only payloads (no bubble of their own)
+
+        if payload.kind == .groupInfo, let info = payload.group {
+            await persistRatchetAdvance(conv: conv, newWatermark: newWatermark, newChain: newChain)
+            if let applied = store.applyGroupInfo(info, senderRoutingID: senderAccountRoutingID, ts: eventTs) {
+                // A member's linked devices travel in group-info: remember
+                // them on matching contacts so 1:1 fan-out reaches them too.
+                for member in info.members {
+                    for delegation in member.devices ?? [] where delegation.verify()
+                        && delegation.primaryRoutingID == member.routingID {
+                        store.upsertLinkedDevice(
+                            LinkedDevice(routingID: delegation.deviceRoutingID, bundle: delegation.device, label: delegation.label, delegation: delegation),
+                            forContact: member.routingID
+                        )
+                    }
+                }
+                let senderName = store.memberAlias(routingID: senderAccountRoutingID, in: applied.conversation)
+                if applied.created {
+                    store.appendSystem(
+                        convID: applied.conversation.id, id: "group-add-\(envelope.id)",
+                        text: sender.isOwnDevice
+                            ? "Group “\(applied.conversation.title)” synced to this device"
+                            : "\(senderName) added you to “\(applied.conversation.title)”",
+                        incoming: !sender.isOwnDevice, ts: eventTs
+                    )
+                } else if applied.changed {
+                    store.appendSystem(
+                        convID: applied.conversation.id, id: "group-update-\(envelope.id)",
+                        text: sender.isOwnDevice ? "You updated the group" : "\(senderName) updated the group",
+                        incoming: !sender.isOwnDevice, ts: eventTs
+                    )
+                }
+            }
+            return true
+        }
+
+        if payload.kind == .deviceLink, let link = payload.deviceLink {
+            await persistRatchetAdvance(conv: conv, newWatermark: newWatermark, newChain: newChain)
+            await handleDeviceLinkPayload(link, sender: sender)
+            return true
+        }
+
+        if payload.kind == .contactSync {
+            await persistRatchetAdvance(conv: conv, newWatermark: newWatermark, newChain: newChain)
+            if sender.isOwnDevice {
+                store.applySyncedContacts(payload.contacts ?? [])
+            }
+            return true
+        }
+
+        if payload.kind == .deviceLinkRequest {
+            // Only handled from unknown senders (before a contact exists).
+            await persistRatchetAdvance(conv: conv, newWatermark: newWatermark, newChain: newChain)
+            return true
+        }
+
+        // MARK: Where does this payload land?
+
+        // - Group-scoped payloads (payload.groupID) → the group conversation.
+        // - Self-sync copies from our own linked device → the conversation
+        //   named by payload.syncPeer (1:1) or payload.groupID (group), stored
+        //   as outgoing.
+        // - Everything else → the 1:1 conversation with the sender's account.
+        var targetConv = conv
+        var wireID: String? = nil
+        var rowID = envelope.id
+        let sharedID = payload.groupMessageID
+        let isOwnSync = sender.isOwnDevice
+
+        if let groupID = payload.groupID, !groupID.isEmpty {
+            guard let groupConv = store.groupConversation(groupID: groupID) else {
+                // Group state hasn't reached us (missed group-info): consume the
+                // envelope so the relay stops redelivering it.
+                await persistRatchetAdvance(conv: conv, newWatermark: newWatermark, newChain: newChain)
+                return true
+            }
+            targetConv = groupConv
+            if let sharedID { rowID = sharedID; wireID = envelope.id }
+            if store.message(id: rowID) != nil {
+                await persistRatchetAdvance(conv: conv, newWatermark: newWatermark, newChain: newChain)
+                return true
+            }
+        } else if isOwnSync {
+            guard let peer = payload.syncPeer, let peerConv = store.conversation(peerRoutingID: peer) else {
+                await persistRatchetAdvance(conv: conv, newWatermark: newWatermark, newChain: newChain)
+                return true
+            }
+            targetConv = peerConv
+            if let sharedID { rowID = sharedID; wireID = envelope.id }
+            if store.message(id: rowID) != nil {
+                await persistRatchetAdvance(conv: conv, newWatermark: newWatermark, newChain: newChain)
+                return true
+            }
+        } else {
+            guard let peerConv = store.conversation(peerRoutingID: senderAccountRoutingID) else {
+                await persistRatchetAdvance(conv: conv, newWatermark: newWatermark, newChain: newChain)
+                return true
+            }
+            targetConv = peerConv
+            if let sharedID { rowID = sharedID; wireID = envelope.id }
+            if store.message(id: rowID) != nil {
+                await persistRatchetAdvance(conv: conv, newWatermark: newWatermark, newChain: newChain)
+                return true
+            }
+        }
+
         // Text, attachments and kinds this build cannot name get a row;
         // control payloads (reaction, edit, delete, …) only move the ratchet.
         let visible = messageKind(for: payload) != .system || !payload.kind.isKnown
+        let rowSenderAccount = isOwnSync ? myAccountRoutingID : senderAccountRoutingID
         let message: Message? = visible ? Message(
             id: rowID,
             conv: targetConv.id,
-            senderRoutingID: senderRoutingID,
+            senderRoutingID: rowSenderAccount,
             seq: incomingSeq,
             ts: eventTs,
             kind: messageKind(for: payload),
@@ -1692,13 +2003,14 @@ final class MessageService: ObservableObject {
                 (try? JSONEncoder().encode($0)).flatMap { String(data: $0, encoding: .utf8) }
             },
             callJSON: nil,
-            direction: "in",
-            state: "delivered",
+            direction: isOwnSync ? "out" : "in",
+            state: isOwnSync ? MessageDeliveryState.sent.rawValue : "delivered",
             receivedAt: now,
             replyTo: payload.replyTo,
-            wireID: wireID
+            wireID: wireID,
+            senderDeviceRoutingID: senderRoutingID
         ) : nil
-        let bumpsUnread = payload.kind == .text || payload.kind == .attachmentMeta
+        let bumpsUnread = !isOwnSync && (payload.kind == .text || payload.kind == .attachmentMeta)
         _ = try? await store.database.dbWriter.write { db in
             // Only from the watermark we read: never backward, and never over
             // a concurrent writer's newer position.
@@ -1723,29 +2035,31 @@ final class MessageService: ObservableObject {
         }
 
         // Delivered receipt (sealed, direct or relay — PLAN-v5 §6.3) for
-        // content only; control payloads and endpoint updates don't receipt.
-        if bumpsUnread, !isEndpointUpdate {
-            Task { await sendReceipt(to: contact, ids: [envelope.id], state: .delivered) }
+        // content only; control payloads, endpoint updates and self-sync
+        // copies don't receipt. Address it to the sending device (a linked
+        // device gets its own receipt for its own envelope id).
+        if bumpsUnread, !isEndpointUpdate, let receiptTo = receiptContact(for: sender) {
+            Task { await sendReceipt(to: receiptTo, ids: [envelope.id], state: .delivered) }
         }
 
         switch payload.kind {
         case .endpointUpdate:
-            if let endpoints = payload.endpoints {
-                store.updateEndpoints(routingID: senderRoutingID, endpoints: endpoints, replace: false)
+            if let endpoints = payload.endpoints, !isOwnSync {
+                store.updateEndpoints(routingID: senderAccountRoutingID, endpoints: endpoints, replace: false)
             }
         case .reaction:
             if let reaction = payload.reaction {
-                store.setReaction(messageID: reaction.messageID, senderRoutingID: senderRoutingID, emoji: reaction.emoji, ts: Double(envelope.ts ?? 0))
+                store.setReaction(messageID: reaction.messageID, senderRoutingID: rowSenderAccount, emoji: reaction.emoji, ts: Double(envelope.ts ?? 0))
             }
         case .delete:
             // Only the author may withdraw a message.
             if let target = payload.delete?.messageID, let row = store.message(id: target),
-               row.conv == targetConv.id, row.senderRoutingID == senderRoutingID {
+               row.conv == targetConv.id, row.senderRoutingID == rowSenderAccount {
                 store.applyRemoteDelete(messageID: target, at: eventTs)
             }
         case .edit:
             if let edit = payload.edit, let row = store.message(id: edit.messageID),
-               row.conv == targetConv.id, row.senderRoutingID == senderRoutingID {
+               row.conv == targetConv.id, row.senderRoutingID == rowSenderAccount {
                 store.applyEdit(messageID: edit.messageID, newText: edit.text, editedAt: eventTs)
             }
         case .disappear:
@@ -1753,24 +2067,38 @@ final class MessageService: ObservableObject {
                 store.setDisappearSeconds(convID: targetConv.id, seconds: timer.seconds)
                 store.appendSystem(
                     convID: targetConv.id, id: "disappear-\(envelope.id)",
-                    text: Self.disappearNotice(timer.seconds, byMe: false),
-                    incoming: true, ts: eventTs
+                    text: Self.disappearNotice(timer.seconds, byMe: isOwnSync),
+                    incoming: !isOwnSync, ts: eventTs
                 )
             }
         case .identityHandoff:
-            if let handoff = payload.handoff {
-                applyHandoff(handoff, convID: conv.id, senderRoutingID: senderRoutingID, ts: eventTs)
+            // Identity moves are primary-level; a linked device's copy is not
+            // a new successor announcement.
+            if let handoff = payload.handoff, !sender.isOwnDevice,
+               sender.deviceRoutingID == sender.accountRoutingID {
+                applyHandoff(handoff, convID: conv.id, senderRoutingID: senderAccountRoutingID, ts: eventTs)
             }
         case .profile:
-            if let profile = payload.profile {
-                store.updateProfile(routingID: senderRoutingID, alias: profile.alias, bio: profile.bio)
+            if let profile = payload.profile, !isOwnSync {
+                store.updateProfile(routingID: senderAccountRoutingID, alias: profile.alias, bio: profile.bio)
             }
-        case .groupInfo:
-            break // handled above
         default:
             break
         }
         return true
+    }
+
+    /// Persist a ratchet-only advance (control payloads with no message row).
+    private func persistRatchetAdvance(conv: Conversation, newWatermark: Int, newChain: Data?) async {
+        guard let newChain else { return }
+        _ = try? await store.database.dbWriter.write { db in
+            guard var updated = try Conversation.fetchOne(db, key: conv.id) else { return }
+            if updated.recvSeqWatermark == conv.recvSeqWatermark, newWatermark > updated.recvSeqWatermark {
+                updated.recvSeqWatermark = newWatermark
+                updated.recvChain = newChain.base64EncodedString()
+                try updated.save(db)
+            }
+        }
     }
 
     private func messageKind(for payload: InnerPayload) -> Message.Kind {
@@ -2033,7 +2361,7 @@ final class MessageService: ObservableObject {
         let ids = Array(ids.prefix(500))
         guard !ids.isEmpty,
               let peerBundle = contact.identity,
-              let session = try? identity.session(with: peerBundle, context: "receipts/\(myRoutingID)") else { return }
+              let session = try? identity.session(with: peerBundle, context: "receipts/\(myDeviceRoutingID)") else { return }
         let payload = InnerPayload(receipt: .covering(ids, state: state))
         guard let body = try? session.seal(payload: payload, chainKey: session.initialChainKey) else { return }
         var env = Envelope(
@@ -2051,20 +2379,78 @@ final class MessageService: ObservableObject {
     }
 
     /// Incoming `.receipt`: v5 sealed form first, legacy unsealed direct form
-    /// second (older peers).
-    private func handleReceiptEnvelope(_ envelope: Envelope, senderBundle: IdentityPublicBundle, senderRoutingID: String) async {
+    /// second (older peers). Receipts addressed to a specific device (linked
+    /// device fan-out) carry that device's routing id as `senderRoutingID`.
+    private func handleReceiptEnvelope(
+        _ envelope: Envelope, senderBundle: IdentityPublicBundle,
+        senderRoutingID: String, isOwnDevice: Bool = false
+    ) async {
+        var applied: [String] = []
+        var state: MessageDeliveryState?
         if let body = envelope.body,
            let session = try? identity.session(with: senderBundle, context: "receipts/\(senderRoutingID)"),
            let payload = try? session.openPayload(body, chainKey: session.initialChainKey),
            let receipt = payload.receipt {
-            let state: MessageDeliveryState = receipt.state == .read ? .read : .delivered
-            store.markMessageStates(messageIDs: receipt.allMessageIDs, state: state)
-            // Group copies are named by their per-member envelope id: map each
-            // back to the canonical group message and advance it too.
-            store.applyGroupReceipts(envelopeIDs: receipt.allMessageIDs, state: state)
-            return
+            let s: MessageDeliveryState = receipt.state == .read ? .read : .delivered
+            store.markMessageStates(messageIDs: receipt.allMessageIDs, state: s)
+            // Fan-out copies are named by their per-recipient envelope id: map
+            // each back to the canonical message and advance it too.
+            store.applyGroupReceipts(envelopeIDs: receipt.allMessageIDs, state: s)
+            applied = receipt.allMessageIDs
+            state = s
+        } else if let body = envelope.body,
+                  let payload = try? JSONDecoder().decode(ReceiptPayload.self, from: body) {
+            let s: MessageDeliveryState = payload.state == .read ? .read : .delivered
+            store.markMessageStates(messageIDs: payload.allMessageIDs, state: s)
+            store.applyGroupReceipts(envelopeIDs: payload.allMessageIDs, state: s)
+            applied = payload.allMessageIDs
+            state = s
         }
-        handleReceipt(envelope)
+        guard let state, !isOwnDevice, !applied.isEmpty else { return }
+        // Receipts forwarded from our own other devices already name canonical
+        // ids and must not bounce again; a receipt from a contact is forwarded
+        // as canonical message ids so every linked device updates its copy.
+        let canonical = canonicalMessageIDs(for: applied)
+        guard !canonical.isEmpty else { return }
+        await forwardReceiptToOwnDevices(canonicalIDs: canonical, state: state)
+    }
+
+    /// Map per-recipient envelope ids to the canonical message ids stored on
+    /// every linked device (fan-out copies → parent message; legacy → itself).
+    private func canonicalMessageIDs(for ids: [String]) -> [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        for id in ids {
+            if let fanout = store.groupFanout(envelopeID: id) {
+                if !fanout.messageID.isEmpty, seen.insert(fanout.messageID).inserted {
+                    out.append(fanout.messageID)
+                }
+            } else if store.message(id: id) != nil, seen.insert(id).inserted {
+                out.append(id)
+            }
+        }
+        return out
+    }
+
+    /// Forward a receipt (canonical message ids) to our other linked devices,
+    /// so a receipt that reached one device updates the copy on all of them.
+    private func forwardReceiptToOwnDevices(canonicalIDs: [String], state: MessageDeliveryState) async {
+        let devices = ownOtherDevices()
+        guard !devices.isEmpty else { return }
+        let receiptState: ReceiptPayload.State = state == .read ? .read : .delivered
+        for device in devices {
+            guard let bundle = device.identity,
+                  let session = try? identity.session(with: bundle, context: "receipts/\(myDeviceRoutingID)") else { continue }
+            let payload = InnerPayload(receipt: .covering(canonicalIDs, state: receiptState))
+            guard let body = try? session.seal(payload: payload, chainKey: session.initialChainKey) else { continue }
+            var env = Envelope(type: .receipt, to: bundle.base64, conv: nil, sender: identity.bundle.base64, body: body)
+            try? env.sign(with: identity.keystore)
+            let contact = ownDeviceContact(device)
+            if await sendDirect(env, contact: contact, waitAck: false).connected { continue }
+            let relays = relayClients(for: contact)
+            guard !relays.isEmpty else { continue }
+            await routeViaRelay(env, relays: relays)
+        }
     }
 
     /// Legacy direct-transport receipt (unsealed JSON body).
@@ -2076,31 +2462,30 @@ final class MessageService: ObservableObject {
         store.applyGroupReceipts(envelopeIDs: payload.allMessageIDs, state: state)
     }
 
-    /// Mark a conversation read and send ONE read receipt covering every
-    /// message that was still unread — over an open direct link, otherwise
-    /// sealed via the relay (relays see only opaque receipts, PLAN-v5 §6.3).
+    /// Mark a conversation read and send ONE read receipt per sending device
+    /// covering every message that was still unread — over an open direct
+    /// link, otherwise sealed via the relay (relays see only opaque receipts,
+    /// PLAN-v5 §6.3). Linked devices each sent their own copy, so each gets
+    /// its own receipt naming its envelope ids.
     func markConversationRead(convID: String) {
         store.markRead(convID: convID)
         guard let conv = store.conversation(id: convID) else { return }
+        let receiptsEnabled = store.setting(SettingKey.readReceipts) != "0"
+        let pairs: [(deviceRoutingID: String, wireID: String)]
         if conv.isGroup {
             // Group threads: mark every unread incoming row read, then send one
-            // receipt per sender naming the per-member envelope ids they sent.
-            let wire = store.groupIncomingWireIDs(convID: convID)
-            guard store.setting(SettingKey.readReceipts) != "0", !wire.isEmpty else { return }
-            var bySender: [String: [String]] = [:]
-            for entry in wire { bySender[entry.senderRoutingID, default: []].append(entry.wireID) }
-            for (sender, ids) in bySender {
-                guard let contact = store.memberContact(routingID: sender, in: conv) else { continue }
-                Task { await sendReceipt(to: contact, ids: ids, state: .read) }
-            }
-            return
+            // receipt per sending device naming the envelope ids it sent.
+            pairs = store.groupIncomingWireIDs(convID: convID)
+        } else {
+            pairs = store.markIncomingReadByDevice(convID: convID)
         }
-        guard store.setting(SettingKey.readReceipts) != "0",
-              let contact = store.contact(routingID: conv.peerRoutingID),
-              !contact.isBlocked else { return }
-        let ids = store.markIncomingRead(convID: convID)
-        guard !ids.isEmpty else { return }
-        Task { await sendReceipt(to: contact, ids: ids, state: .read) }
+        guard receiptsEnabled, !pairs.isEmpty else { return }
+        var byDevice: [String: [String]] = [:]
+        for entry in pairs { byDevice[entry.deviceRoutingID, default: []].append(entry.wireID) }
+        for (deviceID, ids) in byDevice {
+            guard let contact = receiptContact(deviceRoutingID: deviceID) else { continue }
+            Task { await sendReceipt(to: contact, ids: ids, state: .read) }
+        }
     }
 
     /// Typing indicator: over an open direct link, otherwise as a live-only
@@ -2217,7 +2602,7 @@ final class MessageService: ObservableObject {
         guard !trimmed.isEmpty else { return nil }
         var seen = Set<String>()
         let contacts: [Contact] = memberRoutingIDs.compactMap { id in
-            guard id != myRoutingID, seen.insert(id).inserted,
+            guard id != myAccountRoutingID, seen.insert(id).inserted,
                   let contact = store.contact(routingID: id), !contact.isBlocked else { return nil }
             return contact
         }
@@ -2225,18 +2610,22 @@ final class MessageService: ObservableObject {
         guard !capped.isEmpty else { return nil }
 
         let myAlias = identity.alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        let myDelegations = ownDevices().compactMap(\.delegation)
         let me = GroupMember(
-            routingID: myRoutingID,
+            routingID: myAccountRoutingID,
             alias: myAlias.isEmpty ? "Me" : myAlias,
-            bundle: identity.bundle.base64,
-            relay: homeRelayURL
+            bundle: identity.accountBundle.base64,
+            relay: homeRelayURL,
+            devices: myDelegations.isEmpty ? nil : myDelegations
         )
         let members: [GroupMember] = [me] + capped.map { contact in
-            GroupMember(
+            let devices = contact.linkedDevices.compactMap(\.delegation)
+            return GroupMember(
                 routingID: contact.routingID,
                 alias: contact.displayName,
                 bundle: contact.bundle,
-                relay: contact.relayURL
+                relay: contact.relayURL,
+                devices: devices.isEmpty ? nil : devices
             )
         }
         guard let conv = store.createGroup(name: trimmed, members: members), let groupID = conv.groupID else { return nil }
@@ -2244,7 +2633,12 @@ final class MessageService: ObservableObject {
             id: groupID,
             revision: conv.groupRevision,
             name: conv.title,
-            members: members.map { .init(alias: $0.alias, pub: $0.bundle, relay: $0.relay) }
+            members: members.map {
+                .init(
+                    alias: $0.alias, pub: $0.bundle, relay: $0.relay,
+                    devices: ($0.devices?.isEmpty ?? true) ? nil : $0.devices
+                )
+            }
         )
         store.appendSystem(
             convID: conv.id, id: "group-created-\(UUID().uuidString)",
@@ -2266,10 +2660,15 @@ final class MessageService: ObservableObject {
             id: groupID,
             revision: revision,
             name: String(trimmed.prefix(64)),
-            members: conv.groupMembers.map { .init(alias: $0.alias, pub: $0.bundle, relay: $0.relay) }
+            members: conv.groupMembers.map {
+                .init(
+                    alias: $0.alias, pub: $0.bundle, relay: $0.relay,
+                    devices: ($0.devices?.isEmpty ?? true) ? nil : $0.devices
+                )
+            }
         )
         guard let applied = store.applyGroupInfo(
-            info, senderRoutingID: myRoutingID, ts: Date().timeIntervalSince1970 * 1000
+            info, senderRoutingID: myAccountRoutingID, ts: Date().timeIntervalSince1970 * 1000
         ), applied.changed else { return }
         store.appendSystem(
             convID: convID, id: "group-rename-\(UUID().uuidString)",
@@ -2277,7 +2676,7 @@ final class MessageService: ObservableObject {
             ts: Date().timeIntervalSince1970 * 1000
         )
         let others = applied.conversation.groupMembers
-            .filter { $0.routingID != myRoutingID }
+            .filter { $0.routingID != myAccountRoutingID }
             .compactMap { store.memberContact(routingID: $0.routingID, in: applied.conversation) }
         await sendGroupInfo(info, to: others)
     }
@@ -2288,7 +2687,9 @@ final class MessageService: ObservableObject {
     }
 
     /// Fan `group-info` out pairwise: each recipient gets it as a control
-    /// payload on their existing 1:1 ratchet (or hidden ratchet row).
+    /// payload on their existing 1:1 ratchet (or hidden ratchet row); with
+    /// linked devices this fans out to every device of each recipient plus our
+    /// own other devices (so groups appear there too).
     private func sendGroupInfo(_ info: GroupInfoPayload, to contacts: [Contact]) async {
         let payload = InnerPayload(group: info)
         for contact in contacts {
@@ -2296,6 +2697,14 @@ final class MessageService: ObservableObject {
                 ?? store.ensureRatchetConversation(peerRoutingID: contact.routingID)
             guard let memberConv else { continue }
             await sendControl(payload, convID: memberConv.id, contactOverride: contact)
+        }
+        // With no fan-out targets on any contact (legacy single-device path),
+        // our own linked devices would otherwise never learn about the group.
+        if ownOtherDevices().isEmpty == false {
+            // sendControl above already included own-device sync copies whenever
+            // any contact needed device fan-out; legacy contacts (no linked
+            // devices, no own devices?) cannot happen here because having own
+            // devices makes needsDeviceFanout true for every contact.
         }
     }
 
@@ -2306,26 +2715,58 @@ final class MessageService: ObservableObject {
         _ payload: InnerPayload, conv: Conversation, ts: Int
     ) -> [(envelope: Envelope, contact: Contact, draft: GroupFanoutDraft)] {
         guard let groupID = conv.groupID, !groupID.isEmpty else { return [] }
+        struct Target {
+            let routingID: String
+            let bundle: IdentityPublicBundle
+            let contact: Contact
+            let isOwnDevice: Bool
+        }
+        var targets: [Target] = []
+        for member in conv.groupMembers where member.routingID != myAccountRoutingID {
+            if let bundle = member.identity, let contact = store.memberContact(routingID: member.routingID, in: conv) {
+                targets.append(Target(routingID: member.routingID, bundle: bundle, contact: contact, isOwnDevice: false))
+            }
+            // The member's linked devices (delegated bundles from group-info).
+            for delegation in member.deviceDelegations where delegation.verify()
+                && delegation.primaryRoutingID == member.routingID {
+                guard let bundle = delegation.deviceBundle else { continue }
+                let contact = store.deviceContact(deviceRoutingID: delegation.deviceRoutingID) ?? Contact(
+                    routingID: delegation.deviceRoutingID,
+                    bundle: delegation.device,
+                    alias: member.alias,
+                    relayURL: member.relay,
+                    endpointsJSON: "[]",
+                    tailscaleInvite: nil,
+                    isBlocked: false,
+                    addedAt: 0
+                )
+                targets.append(Target(routingID: delegation.deviceRoutingID, bundle: bundle, contact: contact, isOwnDevice: false))
+            }
+        }
+        // Self-sync copies to our own other linked devices, so every device of
+        // ours sees the same group thread.
+        for device in ownOtherDevices() {
+            guard let bundle = device.identity else { continue }
+            targets.append(Target(routingID: device.routingID, bundle: bundle, contact: ownDeviceContact(device), isOwnDevice: true))
+        }
         var out: [(envelope: Envelope, contact: Contact, draft: GroupFanoutDraft)] = []
-        for member in conv.groupMembers where member.routingID != myRoutingID {
-            guard let bundle = member.identity,
-                  let contact = store.memberContact(routingID: member.routingID, in: conv),
-                  let memberConv = store.ensureRatchetConversation(peerRoutingID: member.routingID),
+        for target in targets {
+            guard let memberConv = store.ensureRatchetConversation(peerRoutingID: target.routingID),
                   let (seq, previousChain) = store.reserveOutgoing(convID: memberConv.id) else { continue }
-            guard let session = try? identity.session(with: bundle, context: myRoutingID) else {
+            guard let session = try? identity.session(with: target.bundle, context: myDeviceRoutingID) else {
                 store.releaseOutgoing(convID: memberConv.id, previousChain: previousChain)
                 continue
             }
             let chainKey = previousChain.map(PairwiseSession.nextChainKey) ?? session.initialChainKey
             var envelope = Envelope(
                 type: .msg,
-                to: bundle.base64,
+                to: target.bundle.base64,
                 conv: groupID,
                 seq: seq,
                 ts: ts,
                 sender: identity.bundle.base64
             )
-            let bindsHeader = contact.capabilities.supports(Capability.aadBody)
+            let bindsHeader = target.contact.capabilities.supports(Capability.aadBody)
             let aad = bindsHeader ? (try? envelope.headerBytes()) : nil
             guard let body = try? session.seal(payload: payload, chainKey: chainKey, aad: aad) else {
                 store.releaseOutgoing(convID: memberConv.id, previousChain: previousChain)
@@ -2338,23 +2779,25 @@ final class MessageService: ObservableObject {
                 store.releaseOutgoing(convID: memberConv.id, previousChain: previousChain)
                 continue
             }
-            envelope.push = pushPreview(
-                for: payload, envelopeID: envelope.id, convID: conv.id,
-                peer: bundle, previewConv: groupID
-            )
+            if !target.isOwnDevice {
+                envelope.push = pushPreview(
+                    for: payload, envelopeID: envelope.id, convID: conv.id,
+                    peer: target.bundle, previewConv: groupID
+                )
+            }
             guard let data = try? envelope.encoded() else {
                 store.releaseOutgoing(convID: memberConv.id, previousChain: previousChain)
                 continue
             }
             let draft = GroupFanoutDraft(
                 envelopeID: envelope.id,
-                memberRoutingID: member.routingID,
+                memberRoutingID: target.routingID,
                 memberConvID: memberConv.id,
                 seq: seq,
                 nextChain: chainKey.base64EncodedString(),
                 envelopeData: data
             )
-            out.append((envelope, contact, draft))
+            out.append((envelope, target.contact, draft))
         }
         return out
     }
@@ -2374,6 +2817,7 @@ final class MessageService: ObservableObject {
         var stamped = payload
         stamped.groupID = groupID
         stamped.groupMessageID = canonicalID
+        stamped.deviceDelegation = identity.ownDelegation
         let ts = nowMs
         let sealed = sealGroupEnvelopes(stamped, conv: conv, ts: ts)
         guard !sealed.isEmpty else {
@@ -2383,7 +2827,7 @@ final class MessageService: ObservableObject {
         let message = Message(
             id: canonicalID,
             conv: convID,
-            senderRoutingID: myRoutingID,
+            senderRoutingID: myAccountRoutingID,
             seq: 0,
             ts: Double(ts),
             kind: kind,
@@ -2416,6 +2860,7 @@ final class MessageService: ObservableObject {
         guard let conv = store.conversation(id: convID), conv.isGroup, let groupID = conv.groupID else { return false }
         var stamped = payload
         stamped.groupID = groupID
+        stamped.deviceDelegation = identity.ownDelegation
         let sealed = sealGroupEnvelopes(stamped, conv: conv, ts: nowMs)
         guard !sealed.isEmpty else { return false }
         store.commitGroupControlFanout(convID: convID, drafts: sealed.map(\.draft))
@@ -2465,7 +2910,7 @@ final class MessageService: ObservableObject {
             message: Message(
                 id: placeholderID,
                 conv: convID,
-                senderRoutingID: myRoutingID,
+                senderRoutingID: myAccountRoutingID,
                 seq: 0,
                 ts: now * 1000,
                 kind: .attachment,
@@ -2484,7 +2929,7 @@ final class MessageService: ObservableObject {
         // relay's members to fetch.
         var uploadedRelays = Set<String>()
         var anyUpload = false
-        for member in conv.groupMembers where member.routingID != myRoutingID {
+        for member in conv.groupMembers where member.routingID != myAccountRoutingID {
             guard let bundle = member.identity,
                   let contact = store.memberContact(routingID: member.routingID, in: conv),
                   let relay = relayClient(for: contact) else { continue }
@@ -2501,6 +2946,21 @@ final class MessageService: ObservableObject {
                     .error("group blob upload failed on \(key, privacy: .public): \(String(describing: error), privacy: .public)")
             }
         }
+        // Our own linked devices fetch from our account relay(s): make sure the
+        // blob is there too when every member lives elsewhere.
+        for device in ownOtherDevices() {
+            guard let bundle = device.identity,
+                  let relay = relayClient(for: ownDeviceContact(device)) else { continue }
+            let key = relay.baseURL.absoluteString
+            guard uploadedRelays.insert(key).inserted else { continue }
+            do {
+                try await blob.upload(ciphertext, blobID: blobID, relay: relay, recipient: bundle, progressKey: placeholderID)
+                anyUpload = true
+            } catch {
+                Logger(subsystem: "app.meshage", category: "send")
+                    .error("group self-sync blob upload failed on \(key, privacy: .public): \(String(describing: error), privacy: .public)")
+            }
+        }
         guard anyUpload else {
             store.markMessageState(messageID: placeholderID, state: .failed)
             Haptics.error()
@@ -2515,6 +2975,704 @@ final class MessageService: ObservableObject {
             text: captionText, attachmentJSON: attachmentJSON,
             replacingPlaceholder: placeholderID
         )
+    }
+
+    // MARK: Linked devices (multi-device — delegated devices + fan-out)
+
+    /// A new device's pending link request shown on the primary for approval.
+    struct PendingDeviceLinkRequest: Identifiable, Equatable {
+        var id: String { nonce }
+        let nonce: String
+        let deviceRoutingID: String
+        let deviceBundle: String
+        let label: String
+        let relay: String?
+    }
+
+    private struct PendingLinkInvite: Codable {
+        var nonce: String
+        var label: String
+        var createdAt: Double
+    }
+
+    private struct OutgoingLinkRequest: Codable {
+        var invite: DeviceLinkInvite
+        var label: String
+        var startedAt: Double
+    }
+
+    private static let pendingInviteKey = "device.link.pending"
+    private static let outgoingLinkKey = "device.link.outgoing"
+    private static let deviceLinkInviteLifetime: TimeInterval = 600
+
+    /// A Contact-shaped record for one of our own linked devices, used to
+    /// route self-sync copies and receipts to it (via our account relays).
+    private func ownDeviceContact(_ device: AccountDevice) -> Contact {
+        let relays = accountRelayURLs()
+        let relaysData = (try? JSONEncoder().encode(relays)) ?? Data()
+        return Contact(
+            routingID: device.routingID,
+            bundle: device.bundle,
+            alias: identity.alias.isEmpty ? "Me" : identity.alias,
+            relayURL: relays.first,
+            endpointsJSON: "[]",
+            tailscaleInvite: nil,
+            isBlocked: false,
+            addedAt: 0,
+            relayURLsJSON: String(data: relaysData, encoding: .utf8) ?? "[]"
+        )
+    }
+
+    /// Every device a 1:1 payload for `contact` must reach: the contact's
+    /// primary + linked devices, plus our own other linked devices (self-sync).
+    private struct DeviceFanoutTarget {
+        let routingID: String
+        let bundle: IdentityPublicBundle
+        let contact: Contact
+        let isOwnDevice: Bool
+    }
+
+    private func oneToOneTargets(contact: Contact) -> [DeviceFanoutTarget] {
+        var targets: [DeviceFanoutTarget] = []
+        if let primary = contact.identity {
+            targets.append(DeviceFanoutTarget(routingID: contact.routingID, bundle: primary, contact: contact, isOwnDevice: false))
+        }
+        for device in contact.linkedDevices {
+            guard let delegation = device.delegation, delegation.verify(),
+                  delegation.primaryRoutingID == contact.routingID,
+                  let bundle = device.identity else { continue }
+            let dc = store.deviceContact(deviceRoutingID: device.routingID) ?? Contact(
+                routingID: device.routingID,
+                bundle: device.bundle,
+                alias: contact.displayName,
+                relayURL: contact.relayURL,
+                endpointsJSON: "[]",
+                tailscaleInvite: nil,
+                isBlocked: contact.isBlocked,
+                addedAt: contact.addedAt,
+                capsJSON: contact.capsJSON,
+                relayURLsJSON: contact.relayURLsJSON
+            )
+            targets.append(DeviceFanoutTarget(routingID: device.routingID, bundle: bundle, contact: dc, isOwnDevice: false))
+        }
+        for device in ownOtherDevices() {
+            guard let bundle = device.identity else { continue }
+            targets.append(DeviceFanoutTarget(routingID: device.routingID, bundle: bundle, contact: ownDeviceContact(device), isOwnDevice: true))
+        }
+        return targets
+    }
+
+    /// Seal a 1:1 payload once per target device over each device's own
+    /// pairwise ratchet. Self-sync copies carry `syncPeer` (the conversation
+    /// peer's account routing id) so our other devices file them as outgoing.
+    private func sealDeviceEnvelopes(
+        _ payload: InnerPayload, conv: Conversation, contact: Contact, ts: Int
+    ) -> [(envelope: Envelope, contact: Contact, draft: GroupFanoutDraft)] {
+        var out: [(envelope: Envelope, contact: Contact, draft: GroupFanoutDraft)] = []
+        for target in oneToOneTargets(contact: contact) {
+            guard let ratchetRow = store.ensureRatchetConversation(peerRoutingID: target.routingID),
+                  let (seq, previousChain) = store.reserveOutgoing(convID: ratchetRow.id) else { continue }
+            guard let session = try? identity.session(with: target.bundle, context: myDeviceRoutingID) else {
+                store.releaseOutgoing(convID: ratchetRow.id, previousChain: previousChain)
+                continue
+            }
+            let chainKey = previousChain.map(PairwiseSession.nextChainKey) ?? session.initialChainKey
+            var variant = payload
+            variant.syncPeer = target.isOwnDevice ? contact.routingID : nil
+            var envelope = Envelope(
+                type: .msg,
+                to: target.bundle.base64,
+                conv: conv.id,
+                seq: seq,
+                ts: ts,
+                sender: identity.bundle.base64
+            )
+            let bindsHeader = target.contact.capabilities.supports(Capability.aadBody)
+            let aad = bindsHeader ? (try? envelope.headerBytes()) : nil
+            guard let body = try? session.seal(payload: variant, chainKey: chainKey, aad: aad) else {
+                store.releaseOutgoing(convID: ratchetRow.id, previousChain: previousChain)
+                continue
+            }
+            envelope.body = body
+            do {
+                try envelope.sign(with: identity.keystore)
+            } catch {
+                store.releaseOutgoing(convID: ratchetRow.id, previousChain: previousChain)
+                continue
+            }
+            if !target.isOwnDevice {
+                envelope.push = pushPreview(for: variant, envelopeID: envelope.id, convID: conv.id, peer: target.bundle)
+            }
+            guard let data = try? envelope.encoded() else {
+                store.releaseOutgoing(convID: ratchetRow.id, previousChain: previousChain)
+                continue
+            }
+            let draft = GroupFanoutDraft(
+                envelopeID: envelope.id,
+                memberRoutingID: target.routingID,
+                memberConvID: ratchetRow.id,
+                seq: seq,
+                nextChain: chainKey.base64EncodedString(),
+                envelopeData: data
+            )
+            out.append((envelope, target.contact, draft))
+        }
+        return out
+    }
+
+    /// Send a 1:1 message/attachment to every device of `contact` plus our own
+    /// other devices. One local row (canonical id shared by all copies), one
+    /// fan-out row + outbox row per device copy.
+    @discardableResult
+    private func sendPayloadFanout(
+        _ payload: InnerPayload, kind: Message.Kind, convID: String,
+        text: String?, attachmentJSON: String?,
+        replacingPlaceholder placeholderID: String? = nil
+    ) async -> SentVia {
+        guard let conv = store.conversation(id: convID),
+              let contact = store.contact(routingID: conv.peerRoutingID),
+              !contact.isBlocked else { return .queued }
+        let canonicalID = payload.groupMessageID ?? UUID().uuidString.lowercased()
+        var stamped = payload
+        stamped.groupMessageID = canonicalID
+        stamped.deviceDelegation = identity.ownDelegation
+        stamped.syncPeer = nil
+        let ts = nowMs
+        let sealed = sealDeviceEnvelopes(stamped, conv: conv, contact: contact, ts: ts)
+        guard !sealed.isEmpty else {
+            if let placeholderID { store.markMessageState(messageID: placeholderID, state: .failed) }
+            return .queued
+        }
+        let message = Message(
+            id: canonicalID,
+            conv: convID,
+            senderRoutingID: myAccountRoutingID,
+            seq: 0,
+            ts: Double(ts),
+            kind: kind,
+            text: text,
+            attachmentJSON: attachmentJSON,
+            callJSON: nil,
+            direction: "out",
+            state: MessageDeliveryState.sending.rawValue,
+            receivedAt: Date().timeIntervalSince1970,
+            replyTo: stamped.replyTo
+        )
+        store.commitGroupFanout(
+            convID: convID, message: message, drafts: sealed.map(\.draft),
+            replacingPlaceholder: placeholderID
+        )
+        Haptics.messageSent()
+        var viaRelay = false
+        for item in sealed {
+            let via = await dispatch(item.envelope, contact: item.contact)
+            if via == .relay { viaRelay = true }
+        }
+        return viaRelay ? .relay : .queued
+    }
+
+    /// Fan a 1:1 control payload (reaction, edit, delete, timer, profile,
+    /// group-info) out to every device of `contact` + our own other devices.
+    @discardableResult
+    private func sendControlFanout(_ payload: InnerPayload, convID: String, contact: Contact) async -> Bool {
+        guard let conv = store.conversation(id: convID) else { return false }
+        var stamped = payload
+        stamped.deviceDelegation = identity.ownDelegation
+        stamped.syncPeer = nil
+        let sealed = sealDeviceEnvelopes(stamped, conv: conv, contact: contact, ts: nowMs)
+        guard !sealed.isEmpty else { return false }
+        store.commitGroupControlFanout(convID: convID, drafts: sealed.map(\.draft))
+        for item in sealed {
+            _ = await dispatch(item.envelope, contact: item.contact)
+        }
+        return true
+    }
+
+    /// 1:1 attachment for multi-device contacts: encrypt once under a random
+    /// content key, upload the ciphertext to every distinct relay among the
+    /// target devices (contact devices + our own devices), then announce via
+    /// the device fan-out path.
+    private func sendAttachmentFanout(
+        convID: String, contact: Contact, data: Data, name: String, mimeType: String,
+        caption: String?, durationMs: Int?, replyTo: String?
+    ) async {
+        guard let conv = store.conversation(id: convID) else { return }
+        let blobID = UUID().uuidString.lowercased()
+        let now = Date().timeIntervalSince1970
+        let placeholderID = "att-\(blobID)"
+        let captionText = (caption?.isEmpty == false) ? caption : nil
+        let meta: AttachmentMeta
+        let ciphertext: Data
+        do {
+            let contentKey = BlobCrypto.randomContentKey()
+            ciphertext = try BlobCrypto.encrypt(data, key: contentKey)
+            meta = AttachmentMeta(
+                blobID: blobID, name: name, mimeType: mimeType, size: data.count,
+                sha256: Data(SHA256.hash(data: ciphertext)).hexString,
+                key: BlobCrypto.base64(contentKey), durationMs: durationMs
+            )
+        } catch {
+            Logger(subsystem: "app.meshage", category: "send")
+                .error("attachment encryption failed: \(String(describing: error), privacy: .public)")
+            Haptics.error()
+            return
+        }
+        let attachmentJSON = (try? JSONEncoder().encode(meta)).flatMap { String(data: $0, encoding: .utf8) }
+        store.commitAttachmentPlaceholder(
+            convID: convID,
+            message: Message(
+                id: placeholderID, conv: convID, senderRoutingID: myAccountRoutingID,
+                seq: 0, ts: now * 1000, kind: .attachment, text: captionText,
+                attachmentJSON: attachmentJSON, callJSON: nil, direction: "out",
+                state: MessageDeliveryState.sending.rawValue, receivedAt: now, replyTo: replyTo
+            )
+        )
+        var uploadedRelays = Set<String>()
+        var anyUpload = false
+        for target in oneToOneTargets(contact: contact) {
+            guard let relay = relayClient(for: target.contact) else { continue }
+            let key = relay.baseURL.absoluteString
+            guard uploadedRelays.insert(key).inserted else { continue }
+            do {
+                try await blob.upload(ciphertext, blobID: blobID, relay: relay, recipient: target.bundle, progressKey: placeholderID)
+                anyUpload = true
+            } catch {
+                Logger(subsystem: "app.meshage", category: "send")
+                    .error("device fan-out blob upload failed on \(key, privacy: .public): \(String(describing: error), privacy: .public)")
+            }
+        }
+        guard anyUpload else {
+            store.markMessageState(messageID: placeholderID, state: .failed)
+            Haptics.error()
+            return
+        }
+        cacheSentAttachment(data, blobID: blobID)
+        var payload = InnerPayload(attachment: meta)
+        payload.replyTo = replyTo
+        if let caption, !caption.isEmpty { payload.text = caption }
+        await sendPayloadFanout(
+            payload, kind: .attachment, convID: convID,
+            text: captionText, attachmentJSON: attachmentJSON,
+            replacingPlaceholder: placeholderID
+        )
+    }
+
+    /// Send a control payload directly to one of our own linked devices over a
+    /// hidden pairwise ratchet row (used for welcome, group-info backfill and
+    /// contact sync). Persists an outbox row so it retries like any message.
+    @discardableResult
+    private func sendControlToDevice(_ payload: InnerPayload, device: AccountDevice) async -> Bool {
+        guard let bundle = device.identity,
+              let ratchetRow = store.ensureRatchetConversation(peerRoutingID: device.routingID),
+              let (seq, previousChain) = store.reserveOutgoing(convID: ratchetRow.id) else { return false }
+        guard let session = try? identity.session(with: bundle, context: myDeviceRoutingID) else {
+            store.releaseOutgoing(convID: ratchetRow.id, previousChain: previousChain)
+            return false
+        }
+        let chainKey = previousChain.map(PairwiseSession.nextChainKey) ?? session.initialChainKey
+        var envelope = Envelope(
+            type: .msg, to: bundle.base64, conv: ratchetRow.id, seq: seq,
+            ts: nowMs, sender: identity.bundle.base64
+        )
+        guard let body = try? session.seal(payload: payload, chainKey: chainKey) else {
+            store.releaseOutgoing(convID: ratchetRow.id, previousChain: previousChain)
+            return false
+        }
+        envelope.body = body
+        do {
+            try envelope.sign(with: identity.keystore)
+        } catch {
+            store.releaseOutgoing(convID: ratchetRow.id, previousChain: previousChain)
+            return false
+        }
+        guard let data = try? envelope.encoded() else {
+            store.releaseOutgoing(convID: ratchetRow.id, previousChain: previousChain)
+            return false
+        }
+        store.commitOutgoingControl(
+            messageID: envelope.id, convID: ratchetRow.id, seq: seq,
+            nextChain: chainKey.base64EncodedString(), envelopeData: data
+        )
+        _ = await dispatch(envelope, contact: ownDeviceContact(device))
+        return true
+    }
+
+    /// Send a control payload to every other linked device of our account.
+    private func sendControlToOwnDevices(_ payload: InnerPayload) async {
+        var stamped = payload
+        stamped.deviceDelegation = identity.ownDelegation
+        for device in ownOtherDevices() {
+            _ = await sendControlToDevice(stamped, device: device)
+        }
+    }
+
+    /// Push the current contact list to our other linked devices (called after
+    /// adding/accepting a contact on the primary).
+    func syncContactsToOwnDevices() async {
+        guard !ownOtherDevices().isEmpty else { return }
+        await sendControlToOwnDevices(InnerPayload(contacts: store.syncedContacts()))
+    }
+
+    // MARK: Linking flow
+
+    private static func randomNonceHex() -> String {
+        (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+    }
+
+    /// Primary side: start pairing. Returns the invite to show as a QR (and
+    /// stores the one-time nonce for the incoming request).
+    func createDeviceLinkInvite(label: String) -> DeviceLinkInvite? {
+        guard !identity.isLinkedDevice else { return nil }
+        let nonce = Self.randomNonceHex()
+        let pending = PendingLinkInvite(nonce: nonce, label: label, createdAt: Date().timeIntervalSince1970)
+        if let data = try? JSONEncoder().encode(pending) {
+            store.setSetting(Self.pendingInviteKey, String(data: data, encoding: .utf8))
+        }
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        return DeviceLinkInvite(
+            primary: identity.accountBundle.base64,
+            relay: homeRelayURL,
+            nonce: nonce,
+            label: trimmed.isEmpty ? nil : String(trimmed.prefix(64))
+        )
+    }
+
+    /// Primary side: stop waiting for a device to scan the invite.
+    func cancelDeviceLinkInvite() {
+        store.setSetting(Self.pendingInviteKey, nil)
+        pendingDeviceLinkRequest = nil
+    }
+
+    /// Primary side: a new device scanned our invite and sent its request.
+    private func handleDeviceLinkRequest(
+        _ request: DeviceLinkRequest, senderBundle: IdentityPublicBundle, senderRoutingID: String
+    ) async {
+        guard !identity.isLinkedDevice,
+              let raw = store.setting(Self.pendingInviteKey),
+              let data = raw.data(using: .utf8),
+              let pending = try? JSONDecoder().decode(PendingLinkInvite.self, from: data),
+              pending.nonce == request.nonce,
+              Date().timeIntervalSince1970 - pending.createdAt < Self.deviceLinkInviteLifetime,
+              let requestedBundle = request.bundle,
+              requestedBundle.base64 == senderBundle.base64,
+              Fingerprint.routingID(for: requestedBundle) == senderRoutingID else { return }
+        pendingDeviceLinkRequest = PendingDeviceLinkRequest(
+            nonce: request.nonce,
+            deviceRoutingID: senderRoutingID,
+            deviceBundle: senderBundle.base64,
+            label: String(request.label.prefix(64)),
+            relay: request.relay
+        )
+    }
+
+    /// Primary side: dismiss a pending request (and invalidate the invite).
+    func denyDeviceLinkRequest() {
+        pendingDeviceLinkRequest = nil
+        store.setSetting(Self.pendingInviteKey, nil)
+    }
+
+    /// Primary side: authorize the requesting device, send it a welcome
+    /// (account state + contacts + relays), announce it to contacts and bring
+    /// it up to date on existing groups.
+    @discardableResult
+    func approveDeviceLinkRequest(_ request: PendingDeviceLinkRequest) async -> Bool {
+        guard !identity.isLinkedDevice,
+              let deviceBundle = IdentityPublicBundle(base64: request.deviceBundle),
+              let deviceFp = deviceBundle.fingerprint,
+              deviceFp.hexString == request.deviceRoutingID,
+              let delegation = try? DeviceDelegation.make(
+                  primaryKeystore: identity.keystore,
+                  device: deviceBundle,
+                  label: request.label.isEmpty ? "Linked device" : request.label
+              ) else { return false }
+        var devices = ownDevices()
+        if !devices.contains(where: { $0.isPrimary }) {
+            devices.insert(AccountDevice(
+                routingID: myAccountRoutingID, bundle: identity.accountBundle.base64,
+                label: identity.alias.isEmpty ? "Primary" : identity.alias,
+                delegation: nil, isPrimary: true
+            ), at: 0)
+        }
+        let newDevice = AccountDevice(
+            routingID: request.deviceRoutingID, bundle: deviceBundle.base64,
+            label: delegation.label, delegation: delegation, isPrimary: false
+        )
+        if let index = devices.firstIndex(where: { $0.routingID == newDevice.routingID }) {
+            devices[index] = newDevice
+        } else {
+            devices.append(newDevice)
+        }
+        store.setAccountDevices(devices)
+        pendingDeviceLinkRequest = nil
+        store.setSetting(Self.pendingInviteKey, nil)
+
+        // 1. Welcome the new device FIRST (seq 1 on its ratchet row, before any
+        //    other payload touches that row — the unlinked device can only
+        //    open the welcome from an unknown sender).
+        let welcome = DeviceLinkPayload(
+            action: .welcome,
+            delegation: delegation,
+            accountAlias: identity.alias,
+            accountBio: identity.bio,
+            devices: devices.compactMap(\.delegation),
+            contacts: store.syncedContacts(),
+            relays: accountRelayURLs()
+        )
+        _ = await sendControlToDevice(InnerPayload(deviceLink: welcome), device: newDevice)
+
+        // 2. Update our own member entry in every group (its delegated device
+        //    list) and tell the other members — so their group fan-out starts
+        //    reaching the new device too.
+        await syncOwnDevicesIntoGroups()
+
+        // 3. Bring it up to date on existing groups (membership + name).
+        for group in store.conversations where group.isGroup {
+            guard let groupID = group.groupID, !groupID.isEmpty else { continue }
+            let info = GroupInfoPayload(
+                id: groupID, revision: group.groupRevision, name: group.title,
+                members: group.groupMembers.map {
+                    .init(alias: $0.alias, pub: $0.bundle, relay: $0.relay,
+                          devices: ($0.devices?.isEmpty ?? true) ? nil : $0.devices)
+                }
+            )
+            _ = await sendControlToDevice(InnerPayload(group: info), device: newDevice)
+        }
+
+        // 4. Tell every capable contact (and our other devices) about it.
+        await announceDeviceLink(DeviceLinkPayload(action: .link, delegation: delegation), excluding: newDevice.routingID)
+        return true
+    }
+
+    /// Reflect our own linked-device list into every group's member entry (the
+    /// `me` member's `devices`) and re-send `group-info` to the other members
+    /// when it changed. Keeps group fan-out reaching newly linked devices.
+    private func syncOwnDevicesIntoGroups() async {
+        let myDelegations = ownDevices().compactMap(\.delegation)
+        let now = Date().timeIntervalSince1970 * 1000
+        for group in store.conversations where group.isGroup {
+            guard let groupID = group.groupID, !groupID.isEmpty else { continue }
+            var members = group.groupMembers
+            guard let index = members.firstIndex(where: { $0.routingID == myAccountRoutingID }) else { continue }
+            let current = Set((members[index].devices ?? []).map(\.deviceRoutingID))
+            let updated = Set(myDelegations.map(\.deviceRoutingID))
+            guard current != updated else { continue }
+            members[index].devices = myDelegations.isEmpty ? nil : myDelegations
+            let info = GroupInfoPayload(
+                id: groupID,
+                revision: group.groupRevision + 1,
+                name: group.title,
+                members: members.map {
+                    .init(alias: $0.alias, pub: $0.bundle, relay: $0.relay,
+                          devices: ($0.devices?.isEmpty ?? true) ? nil : $0.devices)
+                }
+            )
+            guard let applied = store.applyGroupInfo(info, senderRoutingID: myAccountRoutingID, ts: now) else { continue }
+            let others = applied.conversation.groupMembers
+                .filter { $0.routingID != myAccountRoutingID }
+                .compactMap { store.memberContact(routingID: $0.routingID, in: applied.conversation) }
+            await sendGroupInfo(info, to: others)
+        }
+    }
+
+    /// Primary side: revoke a linked device (contacts stop fanning out to it;
+    /// the device itself is told and wipes its local account).
+    func revokeDevice(_ device: AccountDevice) async {
+        guard !identity.isLinkedDevice, !device.isPrimary,
+              let delegation = device.delegation else { return }
+        store.removeAccountDevice(routingID: device.routingID)
+        // Update group member entries (drop the revoked device) and notify
+        // group members, then tell the revoked device (it wipes its local
+        // account) and every capable contact + our remaining devices.
+        await syncOwnDevicesIntoGroups()
+        _ = await sendControlToDevice(
+            InnerPayload(deviceLink: DeviceLinkPayload(action: .revoke, delegation: delegation)),
+            device: device
+        )
+        await announceDeviceLink(DeviceLinkPayload(action: .revoke, delegation: delegation))
+    }
+
+    /// Fan a `device-link` link/revoke announcement out to every capable
+    /// contact (all their devices) and to our own other devices.
+    private func announceDeviceLink(_ link: DeviceLinkPayload, excluding deviceID: String? = nil) async {
+        let inner = InnerPayload(deviceLink: link)
+        for contact in store.contacts where !contact.isBlocked && contact.capabilities.supports(Capability.deviceLink) {
+            guard let conv = store.conversation(peerRoutingID: contact.routingID) else { continue }
+            _ = await sendControl(inner, convID: conv.id)
+        }
+        for device in ownOtherDevices() where device.routingID != deviceID {
+            _ = await sendControlToDevice(inner, device: device)
+        }
+    }
+
+    /// Apply a `device-link` link/revoke payload received from a contact
+    /// (primary device) or from one of our own devices.
+    private func handleDeviceLinkPayload(_ link: DeviceLinkPayload, sender: ResolvedSender) async {
+        guard link.delegation.verify() else { return }
+        let delegation = link.delegation
+        switch link.action {
+        case .link:
+            if sender.isOwnDevice {
+                store.addAccountDevice(AccountDevice(
+                    routingID: delegation.deviceRoutingID, bundle: delegation.device,
+                    label: delegation.label, delegation: delegation, isPrimary: false
+                ))
+            } else if sender.accountRoutingID == delegation.primaryRoutingID,
+                      sender.deviceRoutingID == sender.accountRoutingID,
+                      store.contact(routingID: sender.accountRoutingID) != nil {
+                store.upsertLinkedDevice(
+                    LinkedDevice(routingID: delegation.deviceRoutingID, bundle: delegation.device, label: delegation.label, delegation: delegation),
+                    forContact: sender.accountRoutingID
+                )
+            }
+        case .revoke:
+            if sender.isOwnDevice {
+                if delegation.deviceRoutingID == myDeviceRoutingID {
+                    await performLocalUnlink()
+                } else {
+                    store.removeAccountDevice(routingID: delegation.deviceRoutingID)
+                    // A secondary device asked the primary to revoke it: tell
+                    // contacts (and the revoked device) so nobody keeps sending
+                    // copies to it.
+                    await announceDeviceLink(DeviceLinkPayload(action: .revoke, delegation: delegation))
+                }
+            } else if sender.accountRoutingID == delegation.primaryRoutingID,
+                      sender.deviceRoutingID == sender.accountRoutingID {
+                store.removeLinkedDevice(routingID: delegation.deviceRoutingID, fromContact: sender.accountRoutingID)
+            }
+        case .welcome:
+            break // handled from unknown senders before a contact exists
+        }
+    }
+
+    /// New device side: send a link request to the primary from a scanned
+    /// invite. Waits for the relay socket, stores the pending request so the
+    /// welcome can be validated, and returns whether the request was routed.
+    func submitDeviceLinkRequest(invite: DeviceLinkInvite, label: String) async -> Bool {
+        guard !identity.isLinkedDevice,
+              let primaryBundle = invite.primaryBundle,
+              primaryBundle.base64 != identity.bundle.base64 else { return false }
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceLabel = trimmed.isEmpty ? "Linked device" : String(trimmed.prefix(64))
+        if let relayString = invite.relay, let normalized = RelayURL.normalize(relayString) {
+            store.setSetting(SettingKey.relayURL, normalized.baseURL)
+            store.setSetting(SettingKey.relayURLImplicit, normalized.schemeExplicit ? nil : "1")
+        }
+        restartRelay()
+        if let relay = relayClient {
+            if relay.state != .connected { relay.connect() }
+            for _ in 0..<40 {
+                if relay.state == .connected { break }
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+        }
+        let outgoing = OutgoingLinkRequest(invite: invite, label: deviceLabel, startedAt: Date().timeIntervalSince1970)
+        if let data = try? JSONEncoder().encode(outgoing) {
+            store.setSetting(Self.outgoingLinkKey, String(data: data, encoding: .utf8))
+        }
+        let request = DeviceLinkRequest(
+            device: identity.bundle.base64, label: deviceLabel,
+            nonce: invite.nonce, relay: homeRelayURL
+        )
+        guard let session = try? identity.session(with: primaryBundle, context: myDeviceRoutingID),
+              let body = try? session.seal(payload: InnerPayload(deviceLinkRequest: request), chainKey: session.initialChainKey) else {
+            return false
+        }
+        var envelope = Envelope(
+            type: .msg, to: primaryBundle.base64, conv: nil, seq: 1,
+            ts: nowMs, sender: identity.bundle.base64, body: body
+        )
+        try? envelope.sign(with: identity.keystore)
+        guard let relay = relayClient, relay.state == .connected else { return false }
+        do {
+            try await relay.route(envelope)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// New device side: cancel a pending link request (before welcome).
+    func cancelOutgoingDeviceLink() {
+        store.setSetting(Self.outgoingLinkKey, nil)
+    }
+
+    /// New device side: the primary's `welcome` arrived. Validate it against
+    /// the pending invite, install the account binding, account devices,
+    /// relays and contacts, then reconnect as the linked device.
+    private func handleDeviceLinkWelcome(
+        _ link: DeviceLinkPayload, senderBundle: IdentityPublicBundle, senderRoutingID: String
+    ) async {
+        guard link.action == .welcome,
+              link.delegation.verify(),
+              link.delegation.device == identity.bundle.base64,
+              let raw = store.setting(Self.outgoingLinkKey),
+              let data = raw.data(using: .utf8),
+              let pending = try? JSONDecoder().decode(OutgoingLinkRequest.self, from: data),
+              pending.invite.primary == link.delegation.primary,
+              senderRoutingID == link.delegation.primaryRoutingID,
+              let primaryBundle = link.delegation.primaryBundle else { return }
+        let alias = (link.accountAlias?.isEmpty == false)
+            ? link.accountAlias!
+            : (pending.label.isEmpty ? "Me" : pending.label)
+        let bio = link.accountBio ?? ""
+        identity.installLinkedAccount(primaryBundle: primaryBundle, delegation: link.delegation, alias: alias, bio: bio)
+        guard identity.isLinkedDevice else { return }
+
+        var devices: [AccountDevice] = [AccountDevice(
+            routingID: link.delegation.primaryRoutingID,
+            bundle: link.delegation.primary,
+            label: "Primary device",
+            delegation: nil,
+            isPrimary: true
+        )]
+        for d in (link.devices ?? []) + [link.delegation] where d.verify()
+            && d.primaryRoutingID == link.delegation.primaryRoutingID {
+            guard !devices.contains(where: { $0.routingID == d.deviceRoutingID }) else { continue }
+            devices.append(AccountDevice(
+                routingID: d.deviceRoutingID, bundle: d.device,
+                label: d.label, delegation: d, isPrimary: false
+            ))
+        }
+        store.setAccountDevices(devices)
+
+        if let relays = link.relays, let first = relays.first, let normalized = RelayURL.normalize(first) {
+            store.setSetting(SettingKey.relayURL, normalized.baseURL)
+            store.setSetting(SettingKey.relayURLImplicit, normalized.schemeExplicit ? nil : "1")
+            let backups = relays.dropFirst().compactMap { RelayURL.normalize($0)?.baseURL }
+            if !backups.isEmpty, let bd = try? JSONEncoder().encode(Array(backups)) {
+                store.setSetting(SettingKey.relayBackups, String(data: bd, encoding: .utf8))
+            }
+        }
+        store.applySyncedContacts(link.contacts ?? [])
+        store.setSetting(Self.outgoingLinkKey, nil)
+        restartRelay()
+    }
+
+    /// Secondary device side: ask the primary to revoke this device, then wipe
+    /// local account state and return to onboarding.
+    func unlinkThisDevice() async {
+        guard identity.isLinkedDevice, let delegation = identity.ownDelegation else { return }
+        if let primary = ownDevices().first(where: { $0.isPrimary }) {
+            let payload = InnerPayload(deviceLink: DeviceLinkPayload(action: .revoke, delegation: delegation))
+            _ = await sendControlToDevice(payload, device: primary)
+            try? await Task.sleep(for: .milliseconds(400))
+        }
+        await performLocalUnlink()
+    }
+
+    /// Wipe account state on this device (revoked / unlinked) and reset to a
+    /// fresh identity so onboarding shows again.
+    private func performLocalUnlink() async {
+        stopRelay()
+        for session in directSessions.values {
+            session.receiveLoop.cancel()
+            await session.transport.close()
+        }
+        directSessions.removeAll()
+        reachability.removeAll()
+        pendingDeviceLinkRequest = nil
+        store.wipeForUnlink()
+        await identity.resetLinkedAccount()
     }
 }
 

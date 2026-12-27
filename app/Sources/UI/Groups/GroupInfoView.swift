@@ -74,7 +74,7 @@ struct GroupInfoView: View {
                     HStack(spacing: Theme.Space.md) {
                         AvatarView(alias: member.alias, size: 36, seed: member.routingID)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(member.routingID == identity.routingID ? "\(member.alias) (you)" : member.alias)
+                            Text(member.routingID == identity.accountRoutingID ? "\(member.alias) (you)" : member.alias)
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(Palette.textPrimary)
                             if let fp = member.identity?.displayFingerprint {
@@ -135,8 +135,8 @@ struct GroupInfoView: View {
 
     private func orderedMembers(_ conversation: Conversation) -> [GroupMember] {
         let members = conversation.groupMembers
-        let me = members.filter { $0.routingID == identity.routingID }
-        let others = members.filter { $0.routingID != identity.routingID }.sorted {
+        let me = members.filter { $0.routingID == identity.accountRoutingID }
+        let others = members.filter { $0.routingID != identity.accountRoutingID }.sorted {
             $0.alias.localizedCaseInsensitiveCompare($1.alias) == .orderedAscending
         }
         return me + others

@@ -20,6 +20,32 @@ protocol IdentityProviding: AnyObject {
     /// Session for a direction (PLAN §6): `context` is the sender's routing ID,
     /// so both peers derive identical per-direction chains.
     func session(with peer: IdentityPublicBundle, context: String) throws -> PairwiseSession
+
+    // MARK: Linked devices (multi-device)
+
+    /// The account (primary) identity bundle. Equals `bundle` on the primary
+    /// device; on a linked device this is the primary's bundle.
+    var accountBundle: IdentityPublicBundle { get }
+    /// Hex routing ID of the account (primary) identity — the identity
+    /// contacts know and conversations are keyed by.
+    var accountRoutingID: String { get }
+    /// True when this device is a delegated companion device.
+    var isLinkedDevice: Bool { get }
+    /// The primary-signed delegation authorizing this device (nil on primary).
+    var ownDelegation: DeviceDelegation? { get }
+    /// Become a delegated companion of `primaryBundle` (after the primary's
+    /// `device-link` welcome). Sets alias/bio (marks the app onboarded).
+    func installLinkedAccount(primaryBundle: IdentityPublicBundle, delegation: DeviceDelegation, alias: String, bio: String)
+    /// Forget the linked-account binding and replace this device's keys with a
+    /// fresh identity (returns the app to onboarding).
+    func resetLinkedAccount() async
+}
+
+extension IdentityProviding {
+    var accountBundle: IdentityPublicBundle { bundle }
+    var accountRoutingID: String { routingID }
+    var isLinkedDevice: Bool { false }
+    var ownDelegation: DeviceDelegation? { nil }
 }
 
 extension IdentityManager: IdentityProviding {}
@@ -33,6 +59,8 @@ final class SoftwareIdentity: IdentityProviding {
     let agreementSource: AgreementKeySource
     var alias: String
     var bio: String
+    private var linkedPrimary: IdentityPublicBundle?
+    private var linkedDelegation: DeviceDelegation?
 
     init(alias: String = "", bio: String = "") {
         self.alias = alias
@@ -45,6 +73,28 @@ final class SoftwareIdentity: IdentityProviding {
     }
 
     var routingID: String { Fingerprint.routingID(for: bundle) }
+
+    var accountBundle: IdentityPublicBundle { linkedPrimary ?? bundle }
+    var accountRoutingID: String { Fingerprint.routingID(for: accountBundle) }
+    var isLinkedDevice: Bool { linkedPrimary != nil }
+    var ownDelegation: DeviceDelegation? { linkedDelegation }
+
+    func installLinkedAccount(primaryBundle: IdentityPublicBundle, delegation: DeviceDelegation, alias: String, bio: String) {
+        guard delegation.verify(),
+              delegation.device == bundle.base64,
+              delegation.primary == primaryBundle.base64 else { return }
+        linkedPrimary = primaryBundle
+        linkedDelegation = delegation
+        self.alias = alias
+        self.bio = bio
+    }
+
+    func resetLinkedAccount() async {
+        linkedPrimary = nil
+        linkedDelegation = nil
+        alias = ""
+        bio = ""
+    }
 
     func session(with peer: IdentityPublicBundle, context: String) throws -> PairwiseSession {
         try agreementSource.makeSession(with: peer, context: context)

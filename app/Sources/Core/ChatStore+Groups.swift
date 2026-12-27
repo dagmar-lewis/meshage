@@ -81,7 +81,8 @@ extension ChatStore {
                 routingID: fp.hexString,
                 alias: member.alias,
                 bundle: identity.base64,
-                relay: member.relay
+                relay: member.relay,
+                devices: member.devices
             )
         }
         guard !members.isEmpty else { return nil }
@@ -381,9 +382,11 @@ extension ChatStore {
         }
     }
 
-    /// Every incoming message's wire envelope id in a group thread, grouped by
-    /// sender — the ids a read receipt must name on the sender's device.
-    func groupIncomingWireIDs(convID: String) -> [(senderRoutingID: String, wireID: String)] {
+    /// Every incoming message's wire envelope id in a group thread, keyed by
+    /// the **device** that sent it — the ids a read receipt must name on that
+    /// device. Legacy rows have `wireID == nil` → message id; legacy senders
+    /// have no separate device id → account routing id.
+    func groupIncomingWireIDs(convID: String) -> [(deviceRoutingID: String, wireID: String)] {
         let rows = (try? database.dbWriter.write { db -> [Message] in
             let unread = try Message
                 .filter { $0.conv == convID && $0.direction == "in" && $0.state == MessageDeliveryState.delivered.rawValue }
@@ -395,8 +398,8 @@ extension ChatStore {
             return unread
         }) ?? []
         return rows.compactMap { row in
-            guard let wire = row.wireID ?? (row.kind == .text || row.kind == .attachment ? row.id : nil) else { return nil }
-            return (row.senderRoutingID, wire)
+            guard let wire = row.wireID ?? ((row.kind == .text || row.kind == .attachment) ? row.id : nil) else { return nil }
+            return (row.receiptDeviceRoutingID, wire)
         }
     }
 

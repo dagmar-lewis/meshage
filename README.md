@@ -12,8 +12,9 @@ peers.
   hardening, push previews).
 - **Docs:** [protocol spec](docs/protocol-spec.md) · [threat model](docs/threat-model.md) ·
   [self-host guide](docs/self-host-guide.md) · [network modes](docs/network-modes.md) ·
-  [always-on node](docs/always-on-node.md) · [privacy policy](docs/privacy.md) ·
-  [App Store compliance](docs/app-store-compliance.md) · [load testing](docs/load-testing.md)
+  [always-on node](docs/always-on-node.md) · [linked devices](docs/linked-devices.md) ·
+  [privacy policy](docs/privacy.md) · [App Store compliance](docs/app-store-compliance.md) ·
+  [load testing](docs/load-testing.md)
 
 ## What is implemented
 
@@ -26,7 +27,11 @@ peers.
   previews via the Notification Service Extension; direct-path attachments and
   relay blobs with random per-attachment keys; cross-relay routing plus
   **relay failover lists** (primary + backup relays on cards, own backups
-  connected and pulled); relay identity pinning and proof of work; **local
+  connected and pulled); **linked devices** (delegated companion devices with
+  primary-signed `DeviceDelegation`s, QR pairing with approval, per-device
+  fan-out + self-sync copies, receipt propagation across devices, group
+  fan-out to members' devices, revocation/unlink); relay identity pinning and
+  proof of work; **local
   full-text message search**; **App Lock** (Face ID / passcode gate) and an
   app-switcher privacy cover; in-app **relay health check** and **relay invite
   QR**; signed abuse reports to the relay operator; CallKit/WebRTC 1:1 calls

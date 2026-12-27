@@ -15,9 +15,11 @@ public enum Capability {
     public static let groups = "groups-1"
     /// Live profile updates (`profile` control payloads: alias + bio).
     public static let profile = "profile-1"
+    /// Linked devices: delegation announcements + multi-device fan-out.
+    public static let deviceLink = "devices-1"
 
     /// What this build understands — advertised on every card it issues.
-    public static let current: [String] = [aadBody, rich, handoff, groups, profile]
+    public static let current: [String] = [aadBody, rich, handoff, groups, profile, deviceLink]
 }
 
 public extension ContactCard {

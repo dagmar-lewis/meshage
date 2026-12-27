@@ -354,6 +354,8 @@ final class ChatStore: ObservableObject {
 
     func deleteContact(routingID: String) {
         _ = try? database.dbWriter.write { db in
+            let contact = try Contact.fetchOne(db, key: routingID)
+            let deviceIDs = contact?.linkedDevices.map(\.routingID) ?? []
             _ = try Contact.filter { $0.routingID == routingID }.deleteAll(db)
             _ = try MessageRequest.filter { $0.senderRoutingID == routingID }.deleteAll(db)
             let convs = try Conversation.filter { $0.peerRoutingID == routingID }.fetchAll(db)
@@ -362,6 +364,11 @@ final class ChatStore: ObservableObject {
                 _ = try OutboxItem.filter { $0.conv == conv.id }.deleteAll(db)
                 _ = try GapChain.filter { $0.conv == conv.id }.deleteAll(db)
                 try conv.delete(db)
+            }
+            // Hidden ratchet rows for the contact's linked devices (no visible
+            // conversation of their own).
+            if !deviceIDs.isEmpty {
+                _ = try Conversation.filter { $0.isHidden == true && deviceIDs.contains($0.peerRoutingID) }.deleteAll(db)
             }
         }
     }

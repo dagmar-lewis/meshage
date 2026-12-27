@@ -26,6 +26,12 @@ public struct InnerPayload: Codable, Sendable, Equatable {
         case disappear
         /// Group membership / name sync for fan-out groups (`group-info`).
         case groupInfo
+        /// Linked device announcement / revocation / welcome (`device-link`).
+        case deviceLink
+        /// A new device asking the primary to authorize it (`device-link-request`).
+        case deviceLinkRequest
+        /// Contact list sync to our own linked devices (`contact-sync`).
+        case contactSync
         /// The sender's profile changed (alias and/or bio) (`profile`).
         case profile
         /// A kind this build does not know.
@@ -43,6 +49,9 @@ public struct InnerPayload: Codable, Sendable, Equatable {
             case .identityHandoff: return "identity-handoff"
             case .disappear: return "disappear"
             case .groupInfo: return "group-info"
+            case .deviceLink: return "device-link"
+            case .deviceLinkRequest: return "device-link-request"
+            case .contactSync: return "contact-sync"
             case .profile: return "profile"
             case let .unknown(raw): return raw
             }
@@ -60,6 +69,9 @@ public struct InnerPayload: Codable, Sendable, Equatable {
             case "identity-handoff": self = .identityHandoff
             case "disappear": self = .disappear
             case "group-info": self = .groupInfo
+            case "device-link": self = .deviceLink
+            case "device-link-request": self = .deviceLinkRequest
+            case "contact-sync": self = .contactSync
             case "profile": self = .profile
             default: self = .unknown(rawValue)
             }
@@ -104,11 +116,25 @@ public struct InnerPayload: Codable, Sendable, Equatable {
     public var groupMessageID: String?
     /// Profile update for `.profile`.
     public var profile: ProfilePayload?
+    /// Linked-device announcement/revocation/welcome for `.deviceLink`.
+    public var deviceLink: DeviceLinkPayload?
+    /// Pairing request from a new device for `.deviceLinkRequest`.
+    public var deviceLinkRequest: DeviceLinkRequest?
+    /// Contact list for `.contactSync` (our own linked devices only).
+    public var contacts: [SyncedContact]?
+    /// Present on payloads sent from a linked (secondary) device: the primary's
+    /// signed authorization, so receivers who missed `device-link` can verify
+    /// and register the device on first contact.
+    public var deviceDelegation: DeviceDelegation?
+    /// On self-sync copies (a linked device → our other devices): routing id
+    /// of the conversation's peer (the recipient of the original message).
+    public var syncPeer: String?
 
     enum CodingKeys: String, CodingKey {
         case kind, text, attachment, receipt, endpoints, replyTo
         case reaction, delete, edit, handoff, disappear, group, profile
         case groupID, groupMessageID
+        case deviceLink, deviceLinkRequest, contacts, deviceDelegation, syncPeer
     }
 
     public init(text: String) {
@@ -166,6 +192,21 @@ public struct InnerPayload: Codable, Sendable, Equatable {
         self.profile = profile
     }
 
+    public init(deviceLink: DeviceLinkPayload) {
+        self.kind = .deviceLink
+        self.deviceLink = deviceLink
+    }
+
+    public init(deviceLinkRequest: DeviceLinkRequest) {
+        self.kind = .deviceLinkRequest
+        self.deviceLinkRequest = deviceLinkRequest
+    }
+
+    public init(contacts: [SyncedContact]) {
+        self.kind = .contactSync
+        self.contacts = contacts
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         kind = Kind(rawValue: try container.decode(String.self, forKey: .kind))
@@ -183,6 +224,11 @@ public struct InnerPayload: Codable, Sendable, Equatable {
         groupID = try container.decodeIfPresent(String.self, forKey: .groupID)
         groupMessageID = try container.decodeIfPresent(String.self, forKey: .groupMessageID)
         profile = try container.decodeIfPresent(ProfilePayload.self, forKey: .profile)
+        deviceLink = try container.decodeIfPresent(DeviceLinkPayload.self, forKey: .deviceLink)
+        deviceLinkRequest = try container.decodeIfPresent(DeviceLinkRequest.self, forKey: .deviceLinkRequest)
+        contacts = try container.decodeIfPresent([SyncedContact].self, forKey: .contacts)
+        deviceDelegation = try container.decodeIfPresent(DeviceDelegation.self, forKey: .deviceDelegation)
+        syncPeer = try container.decodeIfPresent(String.self, forKey: .syncPeer)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -202,6 +248,11 @@ public struct InnerPayload: Codable, Sendable, Equatable {
         try container.encodeIfPresent(groupID, forKey: .groupID)
         try container.encodeIfPresent(groupMessageID, forKey: .groupMessageID)
         try container.encodeIfPresent(profile, forKey: .profile)
+        try container.encodeIfPresent(deviceLink, forKey: .deviceLink)
+        try container.encodeIfPresent(deviceLinkRequest, forKey: .deviceLinkRequest)
+        try container.encodeIfPresent(contacts, forKey: .contacts)
+        try container.encodeIfPresent(deviceDelegation, forKey: .deviceDelegation)
+        try container.encodeIfPresent(syncPeer, forKey: .syncPeer)
     }
 }
 
@@ -362,11 +413,15 @@ public struct GroupInfoPayload: Codable, Sendable, Equatable {
         /// Preferred relay URL from the member's card, when known — lets
         /// every member route fan-out copies to the right inbox.
         public var relay: String?
+        /// The member's linked devices (delegations signed by their primary),
+        /// so fan-out reaches every device they use. Additive/optional.
+        public var devices: [DeviceDelegation]?
 
-        public init(alias: String, pub: String, relay: String? = nil) {
+        public init(alias: String, pub: String, relay: String? = nil, devices: [DeviceDelegation]? = nil) {
             self.alias = alias
             self.pub = pub
             self.relay = relay
+            self.devices = devices
         }
 
         public var identity: IdentityPublicBundle? { IdentityPublicBundle(base64: pub) }

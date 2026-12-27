@@ -57,6 +57,17 @@ struct SettingsView: View {
                             )
                         }
                         .buttonStyle(RowButtonStyle())
+                        SettingsDivider()
+                        NavigationLink(value: "devices") {
+                            SettingsRow(
+                                icon: "ipad.and.iphone",
+                                title: "Linked devices",
+                                value: store.accountDevices().filter { !$0.isPrimary }.isEmpty
+                                    ? (identity.isLinkedDevice ? "Linked" : nil)
+                                    : "\(store.accountDevices().filter { !$0.isPrimary }.count)"
+                            )
+                        }
+                        .buttonStyle(RowButtonStyle())
                     }
                     SettingsFooter(text: "Relays store encrypted messages while you're offline. They can never read them.")
 
@@ -211,6 +222,7 @@ struct SettingsView: View {
                 case "endpoints": EndpointsSettingsView()
                 case "calls": CallSettingsView()
                 case "blocked": BlockedUsersView()
+                case "devices": LinkedDevicesView()
                 default: EmptyView()
                 }
             }
@@ -252,7 +264,7 @@ private struct ProfileCard: View {
             AvatarView(
                 alias: identity.alias.isEmpty ? "?" : identity.alias,
                 size: 54,
-                seed: identity.routingID
+                seed: identity.accountRoutingID
             )
             VStack(alignment: .leading, spacing: 3) {
                 Text(identity.alias.isEmpty ? "Set your name" : identity.alias)

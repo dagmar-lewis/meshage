@@ -537,7 +537,7 @@ struct ChatView: View {
 
     private func myReaction(for message: Message) -> Reaction? {
         store.reactionsByMessage[message.id]?.first {
-            $0.senderRoutingID == identity.routingID && !$0.emoji.isEmpty
+            $0.senderRoutingID == identity.accountRoutingID && !$0.emoji.isEmpty
         }
     }
 
@@ -556,7 +556,7 @@ struct ChatView: View {
         for reaction in reactions where !reaction.emoji.isEmpty {
             if counts[reaction.emoji] == nil { order.append(reaction.emoji) }
             counts[reaction.emoji, default: 0] += 1
-            if reaction.senderRoutingID == identity.routingID { mine.insert(reaction.emoji) }
+            if reaction.senderRoutingID == identity.accountRoutingID { mine.insert(reaction.emoji) }
         }
         return order.map {
             ReactionSummary(emoji: $0, count: counts[$0] ?? 0, isMine: mine.contains($0))

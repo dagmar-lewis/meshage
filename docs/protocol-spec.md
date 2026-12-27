@@ -1581,3 +1581,44 @@ ratchets — no new server state, no shared group key, no relay change. Capped a
 
 Wire additions are additive and gated on the `groups-1` capability; older
 clients ignore `groupID`/`groupMessageID`/`group.id` (lenient decoders).
+
+## 23. Linked devices (multi-device, `devices-1`)
+
+Capability `devices-1`. A linked device has its own identity key pair; the
+primary identity signs a **DeviceDelegation** over
+`len("meshage-device-link-v1") ‖ len(primary) ‖ len(device) ‖ len(label) ‖ len(issuedAt)`
+(length-prefixed, UTF-8; `sig` = primary ECDSA-P256 DER, base64). Contacts
+verify the delegation before accepting envelopes whose `sender` is the device
+bundle.
+
+- **Pairing** — primary shows `meshage://link?d=<base64url(DeviceLinkInvite)>`
+  (`{v:1, primary, relay?, nonce, label?}`). The new device sends a sealed
+  `InnerPayload` kind `device-link-request` (`DeviceLinkRequest {device, label,
+  nonce, relay?}`) on its initial ratchet (`seq: 1`, `context = device routing
+  id`). The primary accepts only when the nonce matches an unexpired pending
+  invite and asks the user to approve.
+- **`device-link` payload** (`DeviceLinkPayload {action, delegation,
+  accountAlias?, accountBio?, devices?, contacts?, relays?}`) — `welcome`
+  (primary → new device: delegations, contacts, relays), `link` (primary →
+  contacts + own devices), `revoke` (primary → contacts, own devices, and the
+  revoked device).
+- **`contact-sync` payload** (`contacts: [SyncedContact]`) — primary → own
+  linked devices after adding/accepting a contact.
+- **Payload fields** — `deviceDelegation` rides on payloads sent from a linked
+  device so receivers can verify + register it on first contact;
+  `syncPeer` names the 1:1 conversation peer on self-sync copies (own linked
+  device → our other devices), which are stored as outgoing.
+- **Fan-out** — each 1:1 message is sealed once per target device (contact
+  primary + contact linked devices + own other devices); each group message is
+  sealed per member primary + member delegated devices
+  (`GroupInfoPayload.Member.devices`) + own other devices. Copies share a
+  canonical `groupMessageID` (stored as the row id); each copy keeps its own
+  envelope id (`wireID`) and outbox/fan-out row (`group_fanout`). Ratchet state
+  is keyed by the **sending device** routing id (visible 1:1 row for a
+  contact's primary, hidden rows for linked devices / own devices).
+- **Receipts** — delivered/read receipts are addressed to the sending device
+  (its envelope ids). A device receiving a receipt forwards it to its own other
+  devices as canonical message ids so read state stays consistent.
+- **Revocation** — contacts drop the device bundle from their contact record;
+  groups drop it from the member's delegation list; the revoked device wipes
+  its local account and returns to onboarding.

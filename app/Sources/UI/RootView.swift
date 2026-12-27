@@ -6,6 +6,7 @@ import SwiftUI
 struct RootView: View {
     @EnvironmentObject private var app: AppEnvironment
     @EnvironmentObject private var store: ChatStore
+    @EnvironmentObject private var messages: MessageService
     /// Debug/verification hook: `-debug.tab <chats|calls|contacts|settings>`
     /// launch arg. Otherwise the last selected tab is restored across the
     /// root rebuild that happens when a theme palette changes.
@@ -60,5 +61,29 @@ struct RootView: View {
             UserDefaults.standard.set(newValue, forKey: "app.selectedTab")
         }
         .tint(Palette.accent)
+        // Linked devices: a new device scanned the pairing QR and is asking to
+        // join this account. Nothing is authorized until the user approves.
+        .alert(
+            "Link “\(messages.pendingDeviceLinkRequest?.label ?? "new device")”?",
+            isPresented: Binding(
+                get: { messages.pendingDeviceLinkRequest != nil },
+                set: { _ in
+                    // Dismissal is driven by the buttons below: Approve
+                    // authorizes the captured request; Deny rejects it.
+                }
+            )
+        ) {
+            Button("Approve") {
+                if let request = messages.pendingDeviceLinkRequest {
+                    Task { @MainActor in _ = await messages.approveDeviceLinkRequest(request) }
+                }
+            }
+            Button("Deny", role: .cancel) {
+                messages.denyDeviceLinkRequest()
+            }
+        } message: {
+            let fp = messages.pendingDeviceLinkRequest?.deviceRoutingID.prefix(16) ?? ""
+            Text("A device that scanned your pairing code is asking to join your account. Only approve it if you are holding that device right now.\n\nDevice key \(fp)…")
+        }
     }
 }

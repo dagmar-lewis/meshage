@@ -42,7 +42,7 @@ struct MyCardView: View {
                     AvatarView(
                         alias: identity.alias.isEmpty ? "?" : identity.alias,
                         size: 88,
-                        seed: identity.routingID
+                        seed: identity.accountRoutingID
                     )
                     VStack(spacing: Theme.Space.xxs) {
                         Text(identity.alias.isEmpty ? "Your name" : identity.alias)
@@ -189,7 +189,7 @@ struct MyCardView: View {
         publishError = nil
         guard let rawRelay = store.setting(SettingKey.relayURL),
               let base = RelayURL.normalize(rawRelay)?.baseURL,
-              let url = URL(string: base)?.appendingPathComponent("card").appendingPathComponent(identity.routingID) else {
+              let url = URL(string: base)?.appendingPathComponent("card").appendingPathComponent(identity.accountRoutingID) else {
             publishError = "Set your relay in Settings first."
             return
         }
@@ -200,7 +200,7 @@ struct MyCardView: View {
             encoder.outputFormatting = [.sortedKeys]
             let cardData = try encoder.encode(card)
             let sha = Hashing.sha256Hex(cardData)
-            let sig = try identity.keystore.sign(Data("PUT-CARD:\(identity.routingID):\(sha)".utf8))
+            let sig = try identity.keystore.sign(Data("PUT-CARD:\(identity.accountRoutingID):\(sha)".utf8))
             var request = URLRequest(url: url)
             request.httpMethod = "PUT"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -212,7 +212,7 @@ struct MyCardView: View {
                 throw MeshCoreError.transportClosed
             }
             _ = data
-            publishedLink = "\(base)/c/\(identity.routingID)"
+            publishedLink = "\(base)/c/\(identity.accountRoutingID)"
         } catch {
             publishError = "Could not publish the card link. Check your relay and try again."
         }
