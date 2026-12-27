@@ -18,8 +18,17 @@ struct MyCardView: View {
         identity.contactCard(
             endpoints: myEndpoints(),
             relayURL: store.setting("relay.url"),
-            tailscaleInvite: store.setting("identity.tailscaleInvite")
+            tailscaleInvite: store.setting("identity.tailscaleInvite"),
+            relayURLs: Self.backupRelays(from: store)
         )
+    }
+
+    /// Backup relays configured in Settings → Relay (JSON array setting).
+    static func backupRelays(from store: ChatStore) -> [String] {
+        guard let raw = store.setting(SettingKey.relayBackups),
+              let data = raw.data(using: .utf8),
+              let list = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return list
     }
 
     private var payload: String {

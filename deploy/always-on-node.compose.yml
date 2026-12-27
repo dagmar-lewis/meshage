@@ -1,0 +1,40 @@
+# Meshage always-on node (headless)
+#
+# A personal relay node for one household or small group: runs the same
+# `meshage-relay` image in `--node` mode with home-box defaults, prints the
+# relay URL + invite payload, and keeps an encrypted inbox for phones that are
+# offline or switched off. It sees only ciphertext and routing metadata.
+#
+#   docker compose -f deploy/always-on-node.compose.yml up -d --build
+#   docker compose -f deploy/always-on-node.compose.yml logs -f node
+#
+# On a home box without port forwarding, put Tailscale Funnel or Caddy in
+# front (see docs/self-host-guide.md) and set RELAY_PUBLIC_URL accordingly.
+
+name: meshage-node
+
+services:
+  node:
+    build:
+      context: ..
+      dockerfile: relay/Dockerfile
+    image: meshage-relay:local
+    command: ["--node"]
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      RELAY_DATA_DIR: /data
+      RELAY_HOST: 0.0.0.0
+      RELAY_PORT: "8080"
+      # Set this to the URL your phones will dial (LAN IP, Tailscale Funnel
+      # name, or a domain behind Caddy). Left unset, --node advertises the
+      # container's detected LAN address.
+      # RELAY_PUBLIC_URL: http://192.168.1.20:8080
+      # Optional: proof-of-work difficulty for new connections (0 = off).
+      # RELAY_POW_DIFFICULTY: "0"
+    volumes:
+      - node-data:/data
+
+volumes:
+  node-data:

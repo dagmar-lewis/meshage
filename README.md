@@ -12,25 +12,34 @@ peers.
   hardening, push previews).
 - **Docs:** [protocol spec](docs/protocol-spec.md) · [threat model](docs/threat-model.md) ·
   [self-host guide](docs/self-host-guide.md) · [network modes](docs/network-modes.md) ·
-  [load testing](docs/load-testing.md)
+  [always-on node](docs/always-on-node.md) · [privacy policy](docs/privacy.md) ·
+  [App Store compliance](docs/app-store-compliance.md) · [load testing](docs/load-testing.md)
 
 ## What is implemented
 
 - **Client (`app/`)**: 1:1 E2E text and attachments; replies, reactions, edit,
-  delete, disappearing-message timers; message requests for unknown senders;
+  delete, disappearing-message timers; **fan-out groups** (up to 20 members —
+  one sealed copy per member over existing pairwise ratchets, membership sync
+  via `group-info`, group text/attachments/reactions/edits/deletes/renames,
+  group info sheet with rename + leave); message requests for unknown senders;
   contact verification via safety numbers; delivery/read receipts; sealed push
   previews via the Notification Service Extension; direct-path attachments and
-  relay blobs with random per-attachment keys; cross-relay routing; relay
-  identity pinning and proof of work; CallKit/WebRTC 1:1 calls with a dedicated
-  Calls tab (day-grouped local history, tap-to-call-back, message/delete
-  actions, contact picker for starting calls); four local-only themes
-  (Ledger, Porcelain, Clay, Nocturne) with automatic light/dark palettes and
-  theme-aware chat backgrounds (procedural pattern, solid, or on-device photo
-  with blur/dim) in Settings → Appearance; contact profiles (tap the name in
-  a chat or a contact in Contacts) with bio, quick actions, safety controls,
-  and shared media/files/voice galleries showing sent and received items;
-  per-chat settings available from the profile (mute durations, pin,
-  disappearing messages, theme/wallpaper, rename, clear local history).
+  relay blobs with random per-attachment keys; cross-relay routing plus
+  **relay failover lists** (primary + backup relays on cards, own backups
+  connected and pulled); relay identity pinning and proof of work; **local
+  full-text message search**; **App Lock** (Face ID / passcode gate) and an
+  app-switcher privacy cover; in-app **relay health check** and **relay invite
+  QR**; signed abuse reports to the relay operator; CallKit/WebRTC 1:1 calls
+  with a dedicated Calls tab (day-grouped local history, tap-to-call-back,
+  message/delete actions, contact picker for starting calls); four local-only
+  themes (Ledger, Porcelain, Clay, Nocturne) with automatic light/dark
+  palettes and theme-aware chat backgrounds (procedural pattern, solid, or
+  on-device photo with blur/dim) in Settings → Appearance; contact profiles
+  (tap the name in a chat or a contact in Contacts) with bio, quick actions,
+  safety controls, and shared media/files/voice galleries showing sent and
+  received items; per-chat settings available from the profile (mute
+  durations, pin, disappearing messages, theme/wallpaper, rename, clear local
+  history).
 - **Relay (`relay/` + `RelayCore/`)**: SQLite storage, cursor-paginated fetch,
   recipient blocklist, operator bans (temporary and shadow), byte/per-sender
   quotas, allowlist + unknown-sender request gate, `relayStatus` delivery
@@ -53,7 +62,7 @@ peers.
 | `RelayCore/` | SPM package: shared relay core — SQLite stores (inbox, blobs, registrations, blocklist), WebSocket hub, config, relay identity, metrics | `cd RelayCore && swift test` |
 | `relay/` | Vapor relay — the ONE Docker image (default + self-host): inboxes, blob store, signed registration, quotas, TTL, admin; also the `loadgen` executable | `cd relay && swift test`; image: `docker build -f relay/Dockerfile .` from repo root |
 | `push-gateway/` | Vapor APNs gateway (Docker, next to default relay): token registry, alert/VoIP pushes, opaque sealed preview forwarding | `cd push-gateway && swift test`; image: `docker build -f push-gateway/Dockerfile .` from repo root |
-| `deploy/` | docker-compose (relay + push gateway + Caddy + coturn STUN/TURN), Caddyfile, Tailscale Funnel script, env template | `docker compose -f deploy/docker-compose.yml up -d --build` (from repo root) |
+| `deploy/` | docker-compose (relay + push gateway + Caddy + coturn STUN/TURN), Caddyfile, Tailscale Funnel script, env template, always-on-node compose file | `docker compose -f deploy/docker-compose.yml up -d --build` (from repo root); personal node: `docker compose -f deploy/always-on-node.compose.yml up -d --build` |
 | `docs/` | Protocol spec, threat model, self-host guide, network-modes guide, load-testing guide | — |
 
 ## Protocol in one paragraph

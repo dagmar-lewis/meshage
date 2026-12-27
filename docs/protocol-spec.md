@@ -865,6 +865,7 @@ identity.
 | `tsInvite` | string | optional Tailscale node-share invite link |
 | `caps` | array | optional protocol capabilities (`Capability` strings, §6.3); absent on older cards ⇒ v1-only |
 | `bio` | string | optional short profile bio (≤140 chars); cosmetic, also updated live via `profile` payloads |
+| `relays` | array | optional relay failover list (`http(s)://…`, primary first). `relay` stays the primary for older builds; senders try each relay on the card in order before giving up, and the owner's device connects/pulls from every relay on its own card. |
 
 ```json
 {
@@ -1537,3 +1538,46 @@ registers the identity like the WS hello. Nonces are per-process in-memory
 - Per-device multi-device cursors/acks (live fan-out reaches all sessions;
   first device ack still deletes the shared inbox row).
 - Push gateway multi-relay tenancy/FCM provider abstraction.
+
+## 22. Fan-out groups (M4)
+
+Groups are a client-side fan-out primitive over the existing pairwise
+ratchets — no new server state, no shared group key, no relay change. Capped at
+20 members (creator included).
+
+- **Group state (`group-info`)** — an `InnerPayload` of kind `group-info`
+  carrying `GroupInfoPayload { id, revision, name, members: [{alias, pub,
+  relay?}] }`. It is sealed pairwise (1:1 ratchet, control payload — consumes
+  a seq, has no bubble) to every member when the group is created or renamed.
+  `revision` is monotonic: members ignore state older than what they hold.
+  `members` includes the creator (self) so every member can fan out without
+  another round trip. Receivers create the local group thread (or update its
+  name/members) and show a local system notice.
+- **Group messages** — every group payload carries `groupID` (the shared group
+  id) inside the encrypted body; message payloads also carry `groupMessageID`
+  (a stable id shared by every fan-out copy). For each member (except self)
+  the sender allocates the next seq on that member's existing 1:1 pairwise
+  ratchet, seals the payload to that member, signs the envelope, and routes it
+  to the member's relay (or live direct session). Each copy has its own
+  envelope id; the receiver stores the row under `groupMessageID` and keeps
+  the envelope id as `wireID` for receipts.
+- **Ratchet state** — always lives on the 1:1 conversation row for the sender
+  (a hidden local row for group-only members who are not contacts). Group
+  messages never touch a group-level chain.
+- **Controls** — reactions, edits, remote deletes and disappearing timers are
+  fanned out the same way with `groupID`; receivers validate authorship
+  against the group thread. Edits/deletes/reactions name the canonical
+  `groupMessageID`.
+- **Receipts** — delivered/read receipts name the per-member envelope id; the
+  sender maps each id back to its parent group message (`group_fanout`) and
+  advances the aggregate delivery state (all copies accepted ⇒ `sent`, any
+  receipt ⇒ `delivered`/`read`).
+- **Attachments** — encrypted once under a random content key, uploaded to
+  every distinct relay among the members, then announced with the key sealed
+  inside each member's copy.
+- **Push previews** — `conv` in the sealed preview is the shared group id, so
+  a tap on the notification resolves to the group thread on every member's
+  device.
+
+Wire additions are additive and gated on the `groups-1` capability; older
+clients ignore `groupID`/`groupMessageID`/`group.id` (lenient decoders).

@@ -16,6 +16,8 @@ struct ConversationsView: View {
     /// The conversation awaiting delete confirmation (nil = no dialog).
     @State private var pendingDelete: Conversation?
     @State private var showConnectionSheet = false
+    /// Full-text hits across local message history for the current query.
+    @State private var searchHits: [Message] = []
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -31,6 +33,10 @@ struct ConversationsView: View {
             .navigationDestination(for: String.self) { value in
                 if value == "add-contact" {
                     AddContactView()
+                } else if value == "new-group" {
+                    NewGroupView { convID in
+                        path = [convID]
+                    }
                 } else if value == "requests" {
                     RequestsView()
                 } else if store.conversation(id: value) != nil {
@@ -39,12 +45,24 @@ struct ConversationsView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    NavigationLink(value: "add-contact") {
-                        Image(systemName: "qrcode.viewfinder")
+                    Menu {
+                        Button {
+                            path.append("new-group")
+                        } label: {
+                            Label("New group", systemImage: "person.3.fill")
+                        }
+                        Button {
+                            path.append("add-contact")
+                        } label: {
+                            Label("Add contact", systemImage: "qrcode.viewfinder")
+                        }
+                    } label: {
+                        Image(systemName: "plus")
                     }
-                    .accessibilityLabel("Add contact")
+                    .accessibilityLabel("New group or add contact")
                 }
             }
+            .onChange(of: query) { _, _ in refreshSearchHits() }
             .onAppear { openPendingConversation() }
             .onChange(of: app.pendingConversationID) { _, _ in openPendingConversation() }
             .sheet(isPresented: $showConnectionSheet) {
@@ -107,11 +125,11 @@ struct ConversationsView: View {
                     .listRowSeparator(.hidden)
                 }
 
-            if hasQuery && visibleConversations.isEmpty {
+            if hasQuery && visibleConversations.isEmpty && searchHits.isEmpty {
                 EmptyStateView(
                     icon: "magnifyingglass",
                     title: "No matches",
-                    detail: "No conversations match “\(trimmedQuery)”."
+                    detail: "No conversations or messages match “\(trimmedQuery)”."
                 )
                 .fixedSize(horizontal: false, vertical: true)
                 .listRowInsets(EdgeInsets())
@@ -143,7 +161,8 @@ struct ConversationsView: View {
                                     conversation: conv,
                                     contact: store.contact(routingID: conv.peerRoutingID),
                                     lastMessage: store.messagesByConv[conv.id]?.last,
-                                    isTyping: messages.typingFrom.contains(conv.peerRoutingID)
+                                    isTyping: !conv.isGroup && messages.typingFrom.contains(conv.peerRoutingID),
+                                    groupSenderName: groupSenderName(for: conv)
                                 )
                                 .padding(.horizontal, Theme.Space.md)
                                 .padding(.vertical, Theme.Space.xs + 2)
@@ -185,6 +204,32 @@ struct ConversationsView: View {
                                 .tint(Palette.accent)
                             }
                         }
+                    }
+                }
+
+                if hasQuery && !searchHits.isEmpty {
+                    Section {
+                        ForEach(searchHits, id: \.id) { hit in
+                            Button {
+                                path.append(hit.conv)
+                            } label: {
+                                MessageSearchRow(
+                                    hit: hit,
+                                    conversation: store.conversation(id: hit.conv),
+                                    senderName: searchSenderName(for: hit),
+                                    query: trimmedQuery
+                                )
+                            }
+                            .buttonStyle(RowButtonStyle())
+                            .listRowInsets(EdgeInsets())
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                        }
+                    } header: {
+                        Text("Messages")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Palette.textTertiary)
+                            .textCase(.uppercase)
                     }
                 }
             }
@@ -270,12 +315,34 @@ struct ConversationsView: View {
            contact.displayName.localizedStandardContains(needle) {
             return true
         }
+        if conversation.isGroup,
+           conversation.groupMembers.contains(where: { $0.alias.localizedStandardContains(needle) }) {
+            return true
+        }
         if let draft = conversation.draft, draft.localizedStandardContains(needle) { return true }
         if let last = store.messagesByConv[conversation.id]?.last {
             if let text = last.text, text.localizedStandardContains(needle) { return true }
             if let name = last.attachmentMeta?.name, name.localizedStandardContains(needle) { return true }
         }
         return false
+    }
+
+    /// Sender label for the last message of a group thread (nil for 1:1).
+    private func groupSenderName(for conversation: Conversation) -> String? {
+        guard conversation.isGroup, let last = store.messagesByConv[conversation.id]?.last,
+              !last.isOutgoing else { return nil }
+        return store.memberAlias(routingID: last.senderRoutingID, in: conversation)
+    }
+
+    private func searchSenderName(for hit: Message) -> String {
+        if hit.isOutgoing { return "You" }
+        guard let conv = store.conversation(id: hit.conv) else { return "" }
+        if conv.isGroup { return store.memberAlias(routingID: hit.senderRoutingID, in: conv) }
+        return store.contact(routingID: hit.senderRoutingID)?.displayName ?? ""
+    }
+
+    private func refreshSearchHits() {
+        searchHits = hasQuery ? store.searchMessages(query: trimmedQuery, limit: 30) : []
     }
 
     /// A notification tap asked for a thread: push it once, onto a clean path.
@@ -385,14 +452,23 @@ struct ConversationRow: View {
     let contact: Contact?
     let lastMessage: Message?
     let isTyping: Bool
+    var groupSenderName: String? = nil
 
     private var displayName: String {
-        contact?.displayName ?? conversation.title
+        conversation.isGroup ? conversation.title : (contact?.displayName ?? conversation.title)
+    }
+
+    private var avatarSeed: String {
+        conversation.isGroup ? (conversation.groupID ?? conversation.id) : conversation.peerRoutingID
+    }
+
+    private var emptyPreviewText: String {
+        conversation.isGroup ? "\(conversation.groupMembers.count) members" : "Say hello"
     }
 
     var body: some View {
         HStack(alignment: .center, spacing: Theme.Space.md) {
-            AvatarView(alias: displayName, size: 52, seed: conversation.peerRoutingID)
+            AvatarView(alias: displayName, size: 52, seed: avatarSeed)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xxs) {
@@ -430,7 +506,7 @@ struct ConversationRow: View {
                         } else if let preview {
                             previewLine(preview)
                         } else {
-                            Text("Say hello")
+                            Text(emptyPreviewText)
                                 .foregroundStyle(Palette.textTertiary)
                         }
                     }
@@ -536,12 +612,18 @@ struct ConversationRow: View {
     private func previewLine(_ preview: Preview) -> some View {
         switch preview {
         case let .text(text):
-            Text((lastMessage?.isOutgoing ?? false) ? "You: \(text)" : text)
+            if lastMessage?.isOutgoing == true {
+                Text("You: \(text)")
+            } else if let groupSenderName {
+                Text("\(groupSenderName): \(text)")
+            } else {
+                Text(text)
+            }
         case let .attachment(label, systemImage):
             HStack(spacing: 3) {
                 Image(systemName: systemImage)
                     .font(.caption2.weight(.semibold))
-                Text((lastMessage?.isOutgoing ?? false) ? "You: \(label)" : label)
+                Text(previewLabel(label))
             }
         case let .call(summary):
             HStack(spacing: 3) {
@@ -561,6 +643,12 @@ struct ConversationRow: View {
         }
     }
 
+    private func previewLabel(_ label: String) -> String {
+        if lastMessage?.isOutgoing == true { return "You: \(label)" }
+        if let groupSenderName { return "\(groupSenderName): \(label)" }
+        return label
+    }
+
     private var timestamp: String? {
         let interval = conversation.lastMessageAt
         guard interval > 0 else { return nil }
@@ -572,5 +660,82 @@ struct ConversationRow: View {
             return "Yesterday"
         }
         return date.formatted(date: .abbreviated, time: .omitted)
+    }
+}
+
+/// One full-text search hit: which thread, who said it, and the matching
+/// snippet with the query emphasised. Local history only.
+private struct MessageSearchRow: View {
+    let hit: Message
+    let conversation: Conversation?
+    let senderName: String
+    let query: String
+
+    private var title: String {
+        guard let conversation else { return "Conversation" }
+        if conversation.isGroup { return conversation.title }
+        return conversation.title
+    }
+
+    private var snippet: String {
+        if let text = hit.text, !text.isEmpty { return text }
+        if let meta = hit.attachmentMeta { return meta.name }
+        return "Message"
+    }
+
+    private var dateText: String {
+        let date = Date(timeIntervalSince1970: hit.ts / 1000)
+        if Calendar.current.isDateInToday(date) {
+            return date.formatted(date: .omitted, time: .shortened)
+        }
+        return date.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: Theme.Space.md) {
+            AvatarView(alias: title, size: 40, seed: conversation?.isGroup == true ? (conversation?.groupID ?? conversation?.id) : conversation?.peerRoutingID)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Palette.textPrimary)
+                        .lineLimit(1)
+                    if !senderName.isEmpty {
+                        Text(senderName)
+                            .font(.caption)
+                            .foregroundStyle(Palette.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    Text(dateText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Palette.textTertiary)
+                }
+                highlighted(snippet)
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.textSecondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.horizontal, Theme.Space.md)
+        .padding(.vertical, Theme.Space.xs + 2)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title), \(senderName): \(snippet)")
+    }
+
+    /// The snippet with every case-insensitive occurrence of the query in
+    /// semibold accent, so the match is obvious at a glance.
+    private func highlighted(_ text: String) -> Text {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return Text(text) }
+        var result = Text("")
+        var remaining = text[...]
+        while let range = remaining.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) {
+            result = result + Text(String(remaining[..<range.lowerBound]))
+            result = result + Text(String(remaining[range])).bold().foregroundStyle(Palette.accent)
+            remaining = remaining[range.upperBound...]
+        }
+        return result + Text(String(remaining))
     }
 }

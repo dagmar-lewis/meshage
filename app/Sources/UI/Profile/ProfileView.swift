@@ -95,6 +95,8 @@ struct ProfileView: View {
     @State private var filter: ProfileMediaFilter = .media
     @State private var showVerify = false
     @State private var confirmBlock = false
+    @State private var isReporting = false
+    @State private var reportNote: String?
     @State private var openChat = false
     @State private var showChatSettings = false
     /// Debug/verification hook: `-debug.openChatSettings` opens chat settings
@@ -753,6 +755,39 @@ struct ProfileView: View {
             .font(.footnote)
             .foregroundStyle(Palette.textSecondary)
             .padding(.horizontal, Theme.Space.xs)
+
+            // App Store 1.2: signed abuse report to the relay operator. The
+            // report carries only routing id + envelope ids (no message text).
+            Button {
+                guard !isReporting else { return }
+                isReporting = true
+                Task { @MainActor in
+                    let ok = await messages.reportAbuse(routingID: contact.routingID)
+                    isReporting = false
+                    reportNote = ok
+                        ? "Report sent to your relay operator."
+                        : "Couldn't send the report — connect to your relay and try again."
+                    Haptics.selection()
+                }
+            } label: {
+                HStack(spacing: Theme.Space.xs) {
+                    if isReporting { ProgressView() }
+                    Label("Report to relay operator", systemImage: "exclamationmark.bubble")
+                }
+            }
+            .buttonStyle(SecondaryButtonStyle(tint: Palette.textSecondary))
+            .disabled(isReporting)
+            if let reportNote {
+                Text(reportNote)
+                    .font(.footnote)
+                    .foregroundStyle(Palette.textSecondary)
+                    .padding(.horizontal, Theme.Space.xs)
+            } else {
+                Text("Sends the relay operator this identity and the ids of messages they sent you. Message content is never included.")
+                    .font(.footnote)
+                    .foregroundStyle(Palette.textSecondary)
+                    .padding(.horizontal, Theme.Space.xs)
+            }
         }
     }
 

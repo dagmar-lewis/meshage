@@ -26,6 +26,7 @@ struct ChatView: View {
     @State private var viewingImage: AttachmentPreview?
     @State private var viewingVideo: AttachmentPreview?
     @State private var showProfile = false
+    @State private var showGroupInfo = false
     /// Debug/verification hook: `-debug.openProfile` opens the profile once
     /// after launching into a thread.
     @State private var didHandleDebugProfile = false
@@ -55,8 +56,13 @@ struct ChatView: View {
         store.messagesByConv[conversationID] ?? []
     }
 
+    private var isGroup: Bool {
+        conversation?.isGroup == true
+    }
+
     private var peerAlias: String {
-        contact?.displayName ?? conversation?.title ?? "Contact"
+        if let conversation, conversation.isGroup { return conversation.title }
+        return contact?.displayName ?? conversation?.title ?? "Contact"
     }
 
     var body: some View {
@@ -81,7 +87,7 @@ struct ChatView: View {
             ScrollView {
                 LazyVStack(spacing: 5) {
                     // The trust story, once, quietly.
-                    E2ENoticeRow(peerAlias: peerAlias)
+                    E2ENoticeRow(peerAlias: peerAlias, isGroup: conversation.isGroup)
                         .padding(.bottom, Theme.Space.xs)
 
                     ForEach(Array(messageList.enumerated()), id: \.element.id) { index, message in
@@ -282,18 +288,38 @@ struct ChatView: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Button {
-                    showProfile = true
+                    if conversation.isGroup {
+                        showGroupInfo = true
+                    } else {
+                        showProfile = true
+                    }
                 } label: {
                     HStack(spacing: 7) {
                         AvatarView(
-                            alias: contact?.alias ?? peerAlias,
+                            alias: conversation.isGroup ? conversation.title : (contact?.alias ?? peerAlias),
                             size: 28,
-                            seed: contact?.routingID ?? conversation.peerRoutingID
+                            seed: conversation.isGroup ? (conversation.groupID ?? conversation.id) : (contact?.routingID ?? conversation.peerRoutingID)
                         )
-                        Text(peerAlias)
-                            .font(.headline)
-                            .foregroundStyle(Palette.textPrimary)
-                            .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack(spacing: 4) {
+                                Text(peerAlias)
+                                    .font(.headline)
+                                    .foregroundStyle(Palette.textPrimary)
+                                    .lineLimit(1)
+                                if let contact, !conversation.isGroup, contact.verifiedAt > 0 {
+                                    Image(systemName: "checkmark.seal.fill")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(Palette.accent)
+                                        .accessibilityLabel("Safety number verified in person")
+                                }
+                            }
+                            if conversation.isGroup {
+                                Text("\(conversation.groupMembers.count) members")
+                                    .font(.caption2)
+                                    .foregroundStyle(Palette.textTertiary)
+                                    .lineLimit(1)
+                            }
+                        }
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(Palette.textTertiary)
@@ -301,13 +327,13 @@ struct ChatView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(peerAlias), view profile")
-                .accessibilityHint("Shows profile and shared media")
+                .accessibilityLabel(conversation.isGroup ? "\(peerAlias), group info" : "\(peerAlias), view profile")
+                .accessibilityHint(conversation.isGroup ? "Shows members and group settings" : "Shows profile and shared media")
             }
             ToolbarItem(placement: .topBarTrailing) {
-                // Calls (M6): audio + video, one call at a time. Connection
-                // state deliberately stays out of the toolbar — it belongs in
-                // the Chats banner and its route sheet.
+                // Calls (M6): audio + video, one call at a time — 1:1 only.
+                // Connection state deliberately stays out of the toolbar — it
+                // belongs in the Chats banner and its route sheet.
                 HStack(spacing: Theme.Space.md) {
                     Menu {
                         ForEach(Self.disappearingOptions) { option in
@@ -325,25 +351,30 @@ struct ChatView: View {
                         Image(systemName: "timer")
                     }
                     .accessibilityLabel("Disappearing messages")
-                    Button {
-                        calls.startCall(convID: conversation.id, video: false)
-                    } label: {
-                        Image(systemName: "phone")
+                    if !conversation.isGroup {
+                        Button {
+                            calls.startCall(convID: conversation.id, video: false)
+                        } label: {
+                            Image(systemName: "phone")
+                        }
+                        .disabled(calls.currentCall != nil)
+                        .accessibilityLabel("Call")
+                        Button {
+                            calls.startCall(convID: conversation.id, video: true)
+                        } label: {
+                            Image(systemName: "video")
+                        }
+                        .disabled(calls.currentCall != nil)
+                        .accessibilityLabel("Video call")
                     }
-                    .disabled(calls.currentCall != nil)
-                    .accessibilityLabel("Call")
-                    Button {
-                        calls.startCall(convID: conversation.id, video: true)
-                    } label: {
-                        Image(systemName: "video")
-                    }
-                    .disabled(calls.currentCall != nil)
-                    .accessibilityLabel("Video call")
                 }
             }
         }
+        .sheet(isPresented: $showGroupInfo) {
+            GroupInfoView(conversationID: conversation.id)
+        }
         .navigationDestination(isPresented: $showProfile) {
-            if let contact {
+            if let contact, !conversation.isGroup {
                 ProfileView(
                     routingID: contact.routingID,
                     conversationID: conversation.id,
@@ -390,12 +421,19 @@ struct ChatView: View {
         case .gap:
             GapDividerRow()
         default:
+            // In a group, the bubble names who sent it and carries the
+            // sender's identity bundle (attachments may need it).
+            let incomingGroupSender: Contact? = conversation.isGroup && !message.isOutgoing
+                ? store.memberContact(routingID: message.senderRoutingID, in: conversation)
+                : nil
+            let bubbleContact = incomingGroupSender ?? contact
             MessageBubble(
                 message: message,
                 isOutgoing: message.isOutgoing,
                 position: bubblePosition(at: index),
-                peerAlias: contact?.displayName ?? conversation.title,
-                peerBundle: contact?.identity,
+                peerAlias: bubbleContact?.displayName ?? conversation.title,
+                peerBundle: bubbleContact?.identity,
+                senderName: incomingGroupSender?.displayName,
                 reply: quotedReply(for: message, conversation: conversation),
                 reactions: message.deletedAt == nil ? reactionSummaries(for: message) : [],
                 actions: actions(for: message),
@@ -537,6 +575,9 @@ struct ChatView: View {
 
     private func senderLabel(for message: Message, conversation: Conversation) -> String {
         if message.isOutgoing { return "You" }
+        if conversation.isGroup {
+            return store.memberAlias(routingID: message.senderRoutingID, in: conversation)
+        }
         return contact?.displayName ?? conversation.title
     }
 
@@ -696,10 +737,13 @@ struct ChatView: View {
 
     /// Download incoming attachments lazily (relay blob store, PLAN §7).
     private func prefetchAttachments() {
-        guard let peer = contact?.identity else { return }
+        guard let conversation else { return }
         for message in messageList where !message.isOutgoing && message.kind == .attachment && message.deletedAt == nil {
             guard let meta = message.attachmentMeta else { continue }
-            Task { await blob.fetchAndStore(meta, peer: peer) }
+            let sender = conversation.isGroup
+                ? store.memberContact(routingID: message.senderRoutingID, in: conversation)?.identity
+                : contact?.identity
+            Task { await blob.fetchAndStore(meta, peer: sender) }
         }
     }
 
@@ -918,13 +962,16 @@ struct AttachmentComposeView: View {
 /// The trust story at the top of every thread — one quiet row, plain words.
 struct E2ENoticeRow: View {
     let peerAlias: String
+    var isGroup: Bool = false
 
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: "lock.fill")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(Palette.accent)
-            Text("End-to-end encrypted. Only you and \(peerAlias) can read this.")
+            Text(isGroup
+                ? "End-to-end encrypted. Only members of \(peerAlias) can read this."
+                : "End-to-end encrypted. Only you and \(peerAlias) can read this.")
                 .font(.caption)
                 .foregroundStyle(Palette.textSecondary)
                 .multilineTextAlignment(.center)
@@ -1060,6 +1107,8 @@ struct MessageBubble: View {
     var position: BubblePosition = .single
     let peerAlias: String
     let peerBundle: IdentityPublicBundle?
+    /// Sender display name for incoming group bubbles (nil in 1:1 threads).
+    var senderName: String? = nil
     var reply: QuotedReply? = nil
     var reactions: [ReactionSummary] = []
     var actions: MessageActions? = nil
@@ -1186,6 +1235,12 @@ struct MessageBubble: View {
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(Palette.textTertiary)
             } else {
+                if let senderName, !isOutgoing {
+                    Text(senderName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Palette.accent)
+                        .lineLimit(1)
+                }
                 if let reply {
                     replyQuote(reply)
                 }
@@ -1435,7 +1490,8 @@ struct MessageBubble: View {
     }
 
     private func fetchAttachment(_ meta: AttachmentMeta) {
-        guard let peerBundle else { return }
+        // Group attachments carry a random content key; the sender bundle is
+        // only needed for legacy pairwise-key attachments.
         Task { _ = await blob.fetchAndStore(meta, peer: peerBundle) }
     }
 

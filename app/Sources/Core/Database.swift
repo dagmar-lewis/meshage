@@ -156,6 +156,40 @@ final class AppDatabase: Sendable {
             }
         }
 
+        // v6: fan-out groups (PLAN §6/M4) + relay failover lists.
+        // - conversation gains the shared group id, applied revision and
+        //   member list (bundles for sealing), plus `isHidden` for internal
+        //   pairwise ratchet rows of group-only members.
+        // - message gains `wireID`: the per-recipient envelope id of a group
+        //   copy, while `id` stays the canonical group message id.
+        // - group_fanout tracks every member copy of a group message/control
+        //   payload (envelope id → parent message, member, delivery state).
+        // - contact gains `relayURLsJSON` (primary + backup relay URLs).
+        migrator.registerMigration("v6") { db in
+            try db.alter(table: "contact") { t in
+                t.add(column: "relayURLsJSON", .text).notNull().defaults(to: "[]")
+            }
+            try db.alter(table: "conversation") { t in
+                t.add(column: "groupID", .text)
+                t.add(column: "groupRevision", .integer).notNull().defaults(to: 0)
+                t.add(column: "groupMembersJSON", .text).notNull().defaults(to: "[]")
+                t.add(column: "isHidden", .boolean).notNull().defaults(to: false)
+            }
+            try db.alter(table: "message") { t in
+                t.add(column: "wireID", .text)
+            }
+            try db.create(table: "group_fanout") { t in
+                t.primaryKey("envelopeID", .text)
+                t.column("messageID", .text).notNull().defaults(to: "")
+                t.column("conv", .text).notNull().indexed()
+                t.column("memberRoutingID", .text).notNull()
+                t.column("state", .text).notNull()
+                t.column("createdAt", .double).notNull()
+            }
+            try db.create(indexOn: "group_fanout", columns: ["messageID"])
+            try db.create(indexOn: "conversation", columns: ["groupID"])
+        }
+
         return migrator
     }
 }

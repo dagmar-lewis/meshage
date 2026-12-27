@@ -27,12 +27,17 @@ public struct ContactCard: Codable, Sendable, Equatable {
     /// Optional short profile bio (≤140 chars), shared on the card and updated
     /// live via `profile` control payloads. Cosmetic, unsigned metadata like alias.
     public var bio: String?
+    /// Ordered relay failover list (primary first). `relay` stays the primary
+    /// for older builds; this additive field lets peers route to a backup
+    /// relay when the primary is unreachable.
+    public var relays: [String]?
 
     enum CodingKeys: String, CodingKey {
         case v, pub, alias, relay, endpoints
         case tailscaleInvite = "tsInvite"
         case caps
         case bio
+        case relays
     }
 
     public init(
@@ -42,7 +47,8 @@ public struct ContactCard: Codable, Sendable, Equatable {
         endpoints: [Endpoint] = [],
         tailscaleInvite: String? = nil,
         caps: [String]? = Capability.current,
-        bio: String? = nil
+        bio: String? = nil,
+        relays: [String]? = nil
     ) {
         self.v = 2
         self.pub = pub
@@ -52,6 +58,17 @@ public struct ContactCard: Codable, Sendable, Equatable {
         self.tailscaleInvite = tailscaleInvite
         self.caps = caps
         self.bio = bio
+        self.relays = relays
+    }
+
+    /// Every relay this card advertises, primary first, de-duplicated.
+    public var allRelays: [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for url in [relay].compactMap({ $0 }) + (relays ?? []) where seen.insert(url).inserted {
+            out.append(url)
+        }
+        return out
     }
 
     // MARK: Derived
@@ -71,6 +88,9 @@ public struct ContactCard: Codable, Sendable, Equatable {
         }
         if let relay, !(relay.hasPrefix("https://") || relay.hasPrefix("http://")) {
             throw MeshCoreError.cardDecodeFailure("relay URL must be http(s)")
+        }
+        for backup in relays ?? [] where !(backup.hasPrefix("https://") || backup.hasPrefix("http://")) {
+            throw MeshCoreError.cardDecodeFailure("relay URLs must be http(s)")
         }
         if let bio, bio.count > 140 {
             throw MeshCoreError.cardDecodeFailure("bio must be 140 characters or fewer")
@@ -95,14 +115,35 @@ public enum CardCodec {
     }
 
     /// Parse a scanned string. Accepts the QR scheme, a bare base64/json card,
-    /// or a short-link URL (returned as `.link` for the caller to fetch).
+    /// a relay invite (`meshage://relay?url=…`), or a short-link URL
+    /// (returned as `.link` for the caller to fetch).
     public enum Parsed: Sendable, Equatable {
         case card(ContactCard)
         case link(URL)
+        case relayInvite(URL)
+    }
+
+    /// Invite QR payload for a relay: `meshage://relay?url=<percent-encoded>`.
+    public static func relayInvitePayload(for relayURL: String) -> String {
+        var components = URLComponents()
+        components.scheme = "meshage"
+        components.host = "relay"
+        components.queryItems = [URLQueryItem(name: "url", value: relayURL)]
+        return components.string ?? "meshage://relay?url=\(relayURL)"
     }
 
     public static func parse(_ raw: String) throws -> Parsed {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trimmed.hasPrefix("meshage://relay") {
+            guard let url = URL(string: trimmed),
+                  let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  let rawURL = components.queryItems?.first(where: { $0.name == "url" })?.value,
+                  let relay = URL(string: rawURL), relay.scheme != nil else {
+                throw MeshCoreError.cardDecodeFailure("bad relay invite")
+            }
+            return .relayInvite(relay)
+        }
 
         if trimmed.hasPrefix("meshage://card") {
             guard let url = URL(string: trimmed),

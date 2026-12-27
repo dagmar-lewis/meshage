@@ -35,6 +35,9 @@ struct Contact: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
     var capsJSON: String
     /// When the user last compared safety numbers in person (0 = never).
     var verifiedAt: Double
+    /// Every relay URL the contact's card advertised, primary first (JSON
+    /// array; `relayURL` stays the primary for older rows).
+    var relayURLsJSON: String
 
     /// The name shown in lists and bubbles.
     var displayName: String {
@@ -44,6 +47,20 @@ struct Contact: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
     }
 
     var identity: IdentityPublicBundle? { IdentityPublicBundle(base64: bundle) }
+
+    /// Relay failover order for this contact: primary card relay first, then
+    /// any advertised backups, de-duplicated.
+    var relayURLs: [String] {
+        get {
+            guard let data = relayURLsJSON.data(using: .utf8),
+                  let list = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+            return list
+        }
+        set {
+            let data = (try? JSONEncoder().encode(newValue)) ?? Data()
+            relayURLsJSON = String(data: data, encoding: .utf8) ?? "[]"
+        }
+    }
 
     var endpoints: [Endpoint] {
         get {
@@ -80,7 +97,8 @@ struct Contact: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
         customAlias: String? = nil,
         capsJSON: String = "[]",
         verifiedAt: Double = 0,
-        bio: String? = nil
+        bio: String? = nil,
+        relayURLsJSON: String = "[]"
     ) {
         self.routingID = routingID
         self.bundle = bundle
@@ -88,6 +106,7 @@ struct Contact: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
         self.bio = bio
         self.customAlias = customAlias
         self.relayURL = relayURL
+        self.relayURLsJSON = relayURLsJSON
         self.endpointsJSON = endpointsJSON
         self.tailscaleInvite = tailscaleInvite
         self.isBlocked = isBlocked
@@ -111,6 +130,50 @@ struct Contact: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
         static let addedAt = Column(CodingKeys.addedAt)
         static let capsJSON = Column(CodingKeys.capsJSON)
         static let verifiedAt = Column(CodingKeys.verifiedAt)
+        static let relayURLsJSON = Column(CodingKeys.relayURLsJSON)
+    }
+}
+
+/// One member of a fan-out group, persisted on the group conversation as JSON.
+struct GroupMember: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var routingID: String
+    var alias: String
+    /// IdentityPublicBundle base64.
+    var bundle: String
+    /// Preferred relay URL from the member's card, when known.
+    var relay: String?
+
+    var id: String { routingID }
+    var identity: IdentityPublicBundle? { IdentityPublicBundle(base64: bundle) }
+}
+
+/// One fan-out copy of a group message (or group control payload): which
+/// member it went to, under which envelope id, and how far it got.
+struct GroupFanout: Codable, Equatable, TableRecord, FetchableRecord, MutablePersistableRecord {
+    /// GRDB derives "groupFanout" from the type name; the migration creates
+    /// "group_fanout".
+    static let databaseTableName = "group_fanout"
+
+    /// Envelope id of the per-member copy (unique per recipient).
+    var envelopeID: String
+    /// Canonical group message id this copy belongs to ("" for control
+    /// payloads such as reactions/edits that have no bubble of their own).
+    var messageID: String
+    /// Local group conversation id.
+    var conv: String
+    /// Member routing id (hex).
+    var memberRoutingID: String
+    /// "sending" | "sent" | "delivered" | "read" | "failed"
+    var state: String
+    var createdAt: Double
+
+    enum Columns {
+        static let envelopeID = Column(CodingKeys.envelopeID)
+        static let messageID = Column(CodingKeys.messageID)
+        static let conv = Column(CodingKeys.conv)
+        static let memberRoutingID = Column(CodingKeys.memberRoutingID)
+        static let state = Column(CodingKeys.state)
+        static let createdAt = Column(CodingKeys.createdAt)
     }
 }
 
@@ -140,10 +203,35 @@ struct Conversation: Codable, Equatable, Identifiable, TableRecord, FetchableRec
     var draft: String?
     /// Disappearing-message timer in seconds (0 = off), agreed in-thread.
     var disappearSeconds: Int
+    /// Shared group id (UUID string) for fan-out groups; nil for 1:1 threads.
+    var groupID: String?
+    /// Highest group-info revision applied (fan-out membership sync).
+    var groupRevision: Int
+    /// Group members (JSON array of `GroupMember`) for fan-out groups.
+    var groupMembersJSON: String
+    /// Internal ratchet rows for group-only members (not contacts) never
+    /// appear in the conversation list.
+    var isHidden: Bool
 
     static let mutedForever: Double = 4_102_444_800 // 2100-01-01
 
     var isMuted: Bool { mutedUntil > Date().timeIntervalSince1970 }
+
+    /// Decoded group member list (empty for 1:1 threads).
+    var groupMembers: [GroupMember] {
+        get {
+            guard let data = groupMembersJSON.data(using: .utf8) else { return [] }
+            return (try? JSONDecoder().decode([GroupMember].self, from: data)) ?? []
+        }
+        set {
+            let data = (try? JSONEncoder().encode(newValue)) ?? Data()
+            groupMembersJSON = String(data: data, encoding: .utf8) ?? "[]"
+        }
+    }
+
+    func member(routingID: String) -> GroupMember? {
+        groupMembers.first { $0.routingID == routingID }
+    }
 
     init(
         id: String,
@@ -160,7 +248,11 @@ struct Conversation: Codable, Equatable, Identifiable, TableRecord, FetchableRec
         isPinned: Bool = false,
         mutedUntil: Double = 0,
         draft: String? = nil,
-        disappearSeconds: Int = 0
+        disappearSeconds: Int = 0,
+        groupID: String? = nil,
+        groupRevision: Int = 0,
+        groupMembersJSON: String = "[]",
+        isHidden: Bool = false
     ) {
         self.id = id
         self.peerRoutingID = peerRoutingID
@@ -177,6 +269,10 @@ struct Conversation: Codable, Equatable, Identifiable, TableRecord, FetchableRec
         self.mutedUntil = mutedUntil
         self.draft = draft
         self.disappearSeconds = disappearSeconds
+        self.groupID = groupID
+        self.groupRevision = groupRevision
+        self.groupMembersJSON = groupMembersJSON
+        self.isHidden = isHidden
     }
 
     enum Columns {
@@ -195,6 +291,10 @@ struct Conversation: Codable, Equatable, Identifiable, TableRecord, FetchableRec
         static let mutedUntil = Column(CodingKeys.mutedUntil)
         static let draft = Column(CodingKeys.draft)
         static let disappearSeconds = Column(CodingKeys.disappearSeconds)
+        static let groupID = Column(CodingKeys.groupID)
+        static let groupRevision = Column(CodingKeys.groupRevision)
+        static let groupMembersJSON = Column(CodingKeys.groupMembersJSON)
+        static let isHidden = Column(CodingKeys.isHidden)
     }
 }
 
@@ -241,6 +341,10 @@ struct Message: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
     var deletedAt: Double?
     /// When this row should be purged locally (disappearing messages).
     var expiresAt: Double?
+    /// Envelope id this row arrived under when it differs from `id` (fan-out
+    /// group copies: `id` is the stable group message id shared by every
+    /// member, `wireID` is this device's copy). Nil for 1:1 messages.
+    var wireID: String?
 
     var isOutgoing: Bool { direction == "out" }
     var deliveryState: MessageDeliveryState? { MessageDeliveryState(rawValue: state) }
@@ -267,7 +371,8 @@ struct Message: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
         replyTo: String? = nil,
         editedAt: Double? = nil,
         deletedAt: Double? = nil,
-        expiresAt: Double? = nil
+        expiresAt: Double? = nil,
+        wireID: String? = nil
     ) {
         self.id = id
         self.conv = conv
@@ -285,6 +390,7 @@ struct Message: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
         self.editedAt = editedAt
         self.deletedAt = deletedAt
         self.expiresAt = expiresAt
+        self.wireID = wireID
     }
 
     enum Columns {
@@ -304,6 +410,7 @@ struct Message: Codable, Equatable, TableRecord, FetchableRecord, MutablePersist
         static let editedAt = Column(CodingKeys.editedAt)
         static let deletedAt = Column(CodingKeys.deletedAt)
         static let expiresAt = Column(CodingKeys.expiresAt)
+        static let wireID = Column(CodingKeys.wireID)
     }
 }
 

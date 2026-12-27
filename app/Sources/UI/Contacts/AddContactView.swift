@@ -15,6 +15,7 @@ struct AddContactView: View {
 
     enum Status: Equatable {
         case added(String)
+        case notice(String)
         case error(String)
     }
 
@@ -64,6 +65,8 @@ struct AddContactView: View {
                     switch status {
                     case let .added(alias):
                         StatusToast(kind: .success("Added \(alias)"))
+                    case let .notice(text):
+                        StatusToast(kind: .success(text))
                     case let .error(text):
                         StatusToast(kind: .error(text))
                     }
@@ -127,10 +130,10 @@ struct AddContactView: View {
             Text("Paste a card")
                 .font(.headline)
                 .foregroundStyle(Palette.textPrimary)
-            Text("If someone sent you their card as text or a link, paste it here.")
+            Text("If someone sent you their card as text or a link — or a relay invite — paste it here.")
                 .font(.footnote)
                 .foregroundStyle(Palette.textSecondary)
-            TextField("meshage://card?d=…", text: $pasteField, axis: .vertical)
+            TextField("meshage://card?d=… or meshage://relay?url=…", text: $pasteField, axis: .vertical)
                 .lineLimit(1...3)
                 .textFieldStyle(.plain)
                 .font(Theme.Mono.font(.footnote, weight: .medium))
@@ -159,6 +162,8 @@ struct AddContactView: View {
             switch try CardCodec.parse(raw) {
             case let .card(card):
                 add(card)
+            case let .relayInvite(url):
+                setRelay(url)
             case let .link(url):
                 Task {
                     do {
@@ -173,6 +178,22 @@ struct AddContactView: View {
             status = .error("That doesn't look like a contact card.")
             Haptics.error()
         }
+    }
+
+    /// Relay invite scanned/pasted: switch this device to the inviter's relay.
+    private func setRelay(_ url: URL) {
+        let raw = url.absoluteString
+        guard let normalized = RelayURL.normalize(raw) else {
+            status = .error("That relay address doesn't look valid.")
+            Haptics.error()
+            return
+        }
+        store.setSetting(SettingKey.relayURL, normalized.baseURL)
+        store.setSetting(SettingKey.relayURLImplicit, normalized.schemeExplicit ? nil : "1")
+        messages.restartRelay()
+        status = .notice("Relay set to \(URL(string: normalized.baseURL)?.host ?? normalized.baseURL)")
+        Haptics.contactAdded()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { dismiss() }
     }
 
     private func add(_ card: ContactCard) {

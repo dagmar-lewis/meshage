@@ -56,6 +56,7 @@ final class AppEnvironment: ObservableObject {
     let store: ChatStore
     let identity: IdentityManager
     let theme: ThemeManager
+    let appLock: AppLockManager
     let messages: MessageService
     let calls: CallService
     let push: PushService
@@ -71,6 +72,7 @@ final class AppEnvironment: ObservableObject {
         identity = IdentityManager.shared
         store = ChatStore(database: database)
         theme = ThemeManager(store: store)
+        appLock = AppLockManager(store: store)
         messages = MessageService(store: store, identity: identity)
         calls = CallService(store: store, identity: identity, messages: messages)
         messages.calls = calls
@@ -104,6 +106,9 @@ final class AppEnvironment: ObservableObject {
             pendingConversationID = id
         } else if let conv = store.conversation(peerRoutingID: id) {
             pendingConversationID = conv.id
+        } else if let group = store.groupConversation(groupID: id) {
+            // Group push previews carry the shared group id.
+            pendingConversationID = group.id
         }
         // Opened from a push: the backlog behind it still has to be pulled.
         messages.ensureConnected()
@@ -216,6 +221,7 @@ struct MeshageApp: App {
             .environmentObject(app.store)
             .environmentObject(app.identity)
             .environmentObject(app.theme)
+            .environmentObject(app.appLock)
             .environmentObject(app.messages)
             .environmentObject(app.messages.blob)
             .environmentObject(app.calls)
@@ -257,6 +263,7 @@ private struct ThemeHost<Content: View>: View {
 private struct RootSelector: View {
     @EnvironmentObject private var identity: IdentityManager
     @EnvironmentObject private var app: AppEnvironment
+    @EnvironmentObject private var appLock: AppLockManager
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -267,9 +274,20 @@ private struct RootSelector: View {
                 OnboardingView()
             }
         }
+        .overlay {
+            if scenePhase != .active || appLock.isLocked {
+                PrivacyCoverView(isLocked: appLock.isLocked) {
+                    Task { await appLock.unlockIfNeeded() }
+                }
+                .animation(Theme.Motion.quickFade, value: appLock.isLocked)
+            }
+        }
         .onAppear {
             app.debugOnboardIfNeeded()
             if identity.isOnboarded { app.startServices() }
+            if appLock.isLocked {
+                Task { await appLock.unlockIfNeeded() }
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             guard identity.isOnboarded else { return }
@@ -279,7 +297,11 @@ private struct RootSelector: View {
                 // iOS killed our sockets while suspended — validate with
                 // a ping, reconnect if dead, then drain + sync (PLAN-v5 §6.4).
                 app.messages.ensureConnected()
+                Task { await appLock.unlockIfNeeded() }
             case .background:
+                // Privacy gate: lock before the app-switcher snapshot is taken
+                // (the cover above is already up while inactive).
+                appLock.lockIfNeeded()
                 // Flush in-flight sends/acks inside a background task and
                 // close the socket cleanly instead of leaving it half-open.
                 app.messages.flushForBackground()

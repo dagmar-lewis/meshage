@@ -32,6 +32,8 @@ targets:
       # into both targets): the preview-key store and the preview opener.
       - path: NSE/PreviewStore.swift
       - path: NSE/PreviewUnlocker.swift
+      # App Store privacy manifest (no tracking, no data collection).
+      - path: Support/PrivacyInfo.xcprivacy
     dependencies:
       - package: MeshCore
       - package: GRDB

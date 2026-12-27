@@ -432,6 +432,7 @@ final class TestDevice {
     func addContact(
         _ other: TestDevice, alias: String? = nil,
         relayURL: String? = nil,
+        relays: [String]? = nil,
         caps: [String]? = Capability.current,
         endpoints: [Endpoint] = []
     ) {
@@ -441,7 +442,8 @@ final class TestDevice {
             relay: relayURL ?? other.store.setting(SettingKey.relayURL),
             endpoints: endpoints,
             tailscaleInvite: nil,
-            caps: caps
+            caps: caps,
+            relays: relays
         )
         store.addContact(from: card)
     }

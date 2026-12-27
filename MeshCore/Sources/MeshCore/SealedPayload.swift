@@ -95,12 +95,20 @@ public struct InnerPayload: Codable, Sendable, Equatable {
     public var disappear: DisappearingTimer?
     /// Group state for `.groupInfo`.
     public var group: GroupInfoPayload?
+    /// Shared group id (UUID string) for any payload that belongs to a
+    /// fan-out group conversation. Nil for 1:1 payloads.
+    public var groupID: String?
+    /// Stable message id shared by every fan-out copy of one group message,
+    /// so reactions/edits/deletes/receipts can name the same message on every
+    /// member's device even though each copy has its own envelope id.
+    public var groupMessageID: String?
     /// Profile update for `.profile`.
     public var profile: ProfilePayload?
 
     enum CodingKeys: String, CodingKey {
         case kind, text, attachment, receipt, endpoints, replyTo
         case reaction, delete, edit, handoff, disappear, group, profile
+        case groupID, groupMessageID
     }
 
     public init(text: String) {
@@ -172,6 +180,8 @@ public struct InnerPayload: Codable, Sendable, Equatable {
         handoff = try container.decodeIfPresent(IdentityHandoffPayload.self, forKey: .handoff)
         disappear = try container.decodeIfPresent(DisappearingTimer.self, forKey: .disappear)
         group = try container.decodeIfPresent(GroupInfoPayload.self, forKey: .group)
+        groupID = try container.decodeIfPresent(String.self, forKey: .groupID)
+        groupMessageID = try container.decodeIfPresent(String.self, forKey: .groupMessageID)
         profile = try container.decodeIfPresent(ProfilePayload.self, forKey: .profile)
     }
 
@@ -189,6 +199,8 @@ public struct InnerPayload: Codable, Sendable, Equatable {
         try container.encodeIfPresent(handoff, forKey: .handoff)
         try container.encodeIfPresent(disappear, forKey: .disappear)
         try container.encodeIfPresent(group, forKey: .group)
+        try container.encodeIfPresent(groupID, forKey: .groupID)
+        try container.encodeIfPresent(groupMessageID, forKey: .groupMessageID)
         try container.encodeIfPresent(profile, forKey: .profile)
     }
 }
@@ -337,28 +349,59 @@ public struct DisappearingTimer: Codable, Sendable, Equatable {
 
 /// Group state for fan-out groups: the member bundles each member needs to
 /// seal to, distributed pairwise by whoever changes the membership.
+///
+/// Fan-out design (PLAN §6, M4): every group message is sealed to each member
+/// over that member's existing pairwise ratchet — one envelope per recipient —
+/// so the relay never learns group membership from ciphertext and there is no
+/// long-lived group key to rotate. `members` always includes the sender (self)
+/// as well, so a newly invited member can fan out without another round trip.
 public struct GroupInfoPayload: Codable, Sendable, Equatable {
     public struct Member: Codable, Sendable, Equatable {
         public var alias: String
         public var pub: String
+        /// Preferred relay URL from the member's card, when known — lets
+        /// every member route fan-out copies to the right inbox.
+        public var relay: String?
 
-        public init(alias: String, pub: String) {
+        public init(alias: String, pub: String, relay: String? = nil) {
             self.alias = alias
             self.pub = pub
+            self.relay = relay
         }
 
         public var identity: IdentityPublicBundle? { IdentityPublicBundle(base64: pub) }
+
+        /// Hex routing id derived from the bundle (empty when malformed).
+        public var routingID: String {
+            guard let identity, let fp = identity.fingerprint else { return "" }
+            return fp.hexString
+        }
     }
 
+    /// Shared group identifier (UUID string). Constant across revisions.
+    public var id: String
     /// Monotonic revision; members ignore state older than what they hold.
     public var revision: Int
     public var name: String
     public var members: [Member]
 
-    public init(revision: Int, name: String, members: [Member]) {
+    public init(id: String = UUID().uuidString, revision: Int, name: String, members: [Member]) {
+        self.id = id
         self.revision = revision
         self.name = name
         self.members = members
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+        revision = try container.decode(Int.self, forKey: .revision)
+        name = try container.decode(String.self, forKey: .name)
+        members = try container.decode([Member].self, forKey: .members)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, revision, name, members
     }
 }
 

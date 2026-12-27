@@ -46,7 +46,9 @@ final class ChatStore: ObservableObject {
             receiveValue: { [weak self] contacts, conversations in
                 self?.contacts = contacts.filter { !$0.isBlocked }
                 self?.blocked = contacts.filter { $0.isBlocked }
-                self?.conversations = conversations
+                // Hidden rows hold pairwise ratchet state for group-only
+                // members — never show them in the chat list.
+                self?.conversations = conversations.filter { !$0.isHidden }
                 for conv in conversations where self?.observedConvs.contains(conv.id) != true {
                     self?.observeMessages(conv: conv.id)
                 }
@@ -149,18 +151,22 @@ final class ChatStore: ObservableObject {
         guard let identity = card.identity, let fp = identity.fingerprint else { return nil }
         let routingID = fp.hexString
         let endpointsData = (try? JSONEncoder().encode(card.endpoints)) ?? Data()
+        let relayList = card.allRelays
+        let relaysData = (try? JSONEncoder().encode(relayList)) ?? Data()
+        let relayURLsJSON = String(data: relaysData, encoding: .utf8) ?? "[]"
 
         let contact = Contact(
             routingID: routingID,
             bundle: identity.base64,
             alias: card.alias,
-            relayURL: card.relay,
+            relayURL: card.relay ?? relayList.first,
             endpointsJSON: String(data: endpointsData, encoding: .utf8) ?? "[]",
             tailscaleInvite: card.tailscaleInvite,
             isBlocked: false,
             addedAt: Date().timeIntervalSince1970,
             capsJSON: PeerCapabilities(card.caps ?? []).json,
-            bio: Self.normalizedBio(card.bio)
+            bio: Self.normalizedBio(card.bio),
+            relayURLsJSON: relayURLsJSON
         )
 
         _ = try? database.dbWriter.write { db in
@@ -168,7 +174,8 @@ final class ChatStore: ObservableObject {
                 // Re-adding refreshes the card's hints (relay, endpoints,
                 // capabilities) but keeps what only this device knows.
                 existing.bundle = identity.base64
-                existing.relayURL = card.relay
+                existing.relayURL = card.relay ?? relayList.first
+                existing.relayURLsJSON = relayURLsJSON
                 existing.endpointsJSON = contact.endpointsJSON
                 existing.capsJSON = contact.capsJSON
                 if !card.alias.isEmpty { existing.alias = card.alias }

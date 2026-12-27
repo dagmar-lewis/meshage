@@ -23,6 +23,10 @@ enum SettingKey {
     static let chatBackgroundBlur = "appearance.backgroundBlur"
     /// Photo background dim overlay opacity (0...0.85; default 0.35).
     static let chatBackgroundDim = "appearance.backgroundDim"
+    /// "1" requires Face ID / device passcode to open the app.
+    static let appLock = "privacy.appLock"
+    /// JSON array of backup relay base URLs (failover list, primary first).
+    static let relayBackups = "relay.backups"
 }
 
 /// A live, authenticated direct session to one contact.
@@ -234,6 +238,26 @@ final class MessageService: ObservableObject {
         homeRelayURL = normalized.baseURL
         relayClient = client(forRelay: normalized.baseURL, schemeImplicit: schemeImplicit)
         blob.relay = relayClient
+        // Relay failover list: connect + register on every backup relay too so
+        // mail routed there (when a sender's primary is unreachable) is pulled
+        // and live-delivered like on the primary.
+        for backup in Self.backupRelayURLs(store: store) where backup != normalized.baseURL {
+            _ = client(forRelay: backup, schemeImplicit: false)
+        }
+    }
+
+    /// Backup relay base URLs from settings (normalized, de-duplicated).
+    static func backupRelayURLs(store: ChatStore) -> [String] {
+        guard let raw = store.setting(SettingKey.relayBackups),
+              let data = raw.data(using: .utf8),
+              let list = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        var seen = Set<String>()
+        var out: [String] = []
+        for entry in list {
+            guard let normalized = RelayURL.normalize(entry)?.baseURL, seen.insert(normalized).inserted else { continue }
+            out.append(normalized)
+        }
+        return out
     }
 
     /// The relay URL changed (Settings): drop every client, reconnect.
@@ -277,14 +301,41 @@ final class MessageService: ObservableObject {
         return client
     }
 
+    /// Base URLs of every relay this device currently has a live connection to
+    /// (home + backups + lazily created contact relays). Observability/tests.
+    var connectedRelayBaseURLs: [String] {
+        relayClients.values.filter { $0.state == .connected }.map(\.baseURL.absoluteString).sorted()
+    }
+
     /// Which relay carries mail for `contact`: theirs when their card names
     /// another relay, otherwise ours. Nil when no relay is configured.
     func relayClient(for contact: Contact) -> RelayClient? {
-        if let theirs = contact.relayURL.flatMap({ RelayURL.normalize($0)?.baseURL }),
-           theirs != homeRelayURL {
-            return client(forRelay: theirs, schemeImplicit: false)
+        relayClients(for: contact).first
+    }
+
+    /// Failover order for one contact: every relay on their card (primary,
+    /// then backups). Only when their card names none do we assume our own
+    /// home relay — routing to a relay the recipient does not read would just
+    /// strand the message there. Clients are created lazily and connect on
+    /// demand; de-duplicated by canonical base URL.
+    func relayClients(for contact: Contact) -> [RelayClient] {
+        var seen = Set<String>()
+        var out: [RelayClient] = []
+        let advertised = contact.relayURLs.isEmpty
+            ? [contact.relayURL].compactMap { $0 }
+            : contact.relayURLs
+        for raw in advertised {
+            guard let base = RelayURL.normalize(raw)?.baseURL, seen.insert(base).inserted else { continue }
+            if base == homeRelayURL {
+                if let relayClient { out.append(relayClient) }
+            } else if let client = client(forRelay: base, schemeImplicit: false) {
+                out.append(client)
+            }
         }
-        return relayClient
+        if out.isEmpty, let relayClient {
+            out.append(relayClient)
+        }
+        return out
     }
 
     /// Called on foregrounding (`scenePhase == .active`) and on network-path
@@ -348,9 +399,7 @@ final class MessageService: ObservableObject {
             await handleIncoming(envelope, via: .relay)
         case let .received(id):
             // relayReceived = durably queued — this is "sent" (PLAN-v5 §4.1).
-            store.markMessageState(messageID: id, state: .sent)
-            store.clearOutbox(messageID: id)
-            inFlight.remove(id)
+            acceptEnvelope(id: id, state: .sent)
         case let .deliveryError(notice):
             handleDeliveryError(notice)
         case let .welcome(welcome):
@@ -412,8 +461,17 @@ final class MessageService: ObservableObject {
             // Nothing else would wake the outbox: drain when the delay is up.
             scheduleDrain(after: delay)
         } else {
-            store.markMessageState(messageID: ref, state: .failed)
-            store.clearOutbox(messageID: ref)
+            if store.message(id: ref) != nil {
+                store.markMessageState(messageID: ref, state: .failed)
+                store.clearOutbox(messageID: ref)
+            } else if let parent = store.markGroupFanout(envelopeID: ref, state: .failed) {
+                // Keep the sealed bytes in the outbox (parked far in the
+                // future) so tap-to-retry can resend this member's copy.
+                store.updateOutbox(messageID: ref, attempts: retryAttempts(messageID: ref), nextRetryAt: Date.distantFuture.timeIntervalSince1970, error: notice.detail ?? notice.code)
+                if !parent.isEmpty { store.recomputeGroupMessageState(messageID: parent) }
+            } else {
+                store.clearOutbox(messageID: ref)
+            }
             inFlight.remove(ref)
             Haptics.error()
         }
@@ -426,9 +484,34 @@ final class MessageService: ObservableObject {
     /// Tap-to-retry on a failed bubble (PLAN-v5 §6.2): forget the backoff and
     /// drain immediately — the sealed envelope bytes are still in the outbox.
     func retryFailed(messageID: String) {
+        let fanouts = store.groupFanouts(messageID: messageID)
+        if !fanouts.isEmpty {
+            // Group message: re-arm only the member copies that hard-failed.
+            for fanout in fanouts where fanout.state == MessageDeliveryState.failed.rawValue {
+                store.resetOutbox(messageID: fanout.envelopeID)
+                _ = store.markGroupFanout(envelopeID: fanout.envelopeID, state: .sending)
+            }
+            store.markMessageState(messageID: messageID, state: .sending)
+            store.recomputeGroupMessageState(messageID: messageID)
+            Task { await drainOutbox() }
+            return
+        }
         store.updateOutbox(messageID: messageID, attempts: 0, nextRetryAt: 0, error: nil)
         store.markMessageState(messageID: messageID, state: .sending)
         Task { await drainOutbox() }
+    }
+
+    /// One envelope copy (1:1 or a group fan-out copy) was accepted by a peer
+    /// ack or a relay confirmation: advance its message/fan-out state and drop
+    /// the outbox row. Safe for control envelopes with no message row.
+    private func acceptEnvelope(id: String, state: MessageDeliveryState) {
+        if store.message(id: id) != nil {
+            store.markMessageState(messageID: id, state: state)
+        } else if let parent = store.markGroupFanout(envelopeID: id, state: state) {
+            if !parent.isEmpty { store.recomputeGroupMessageState(messageID: parent) }
+        }
+        store.clearOutbox(messageID: id)
+        inFlight.remove(id)
     }
 
     /// Full-jitter capped exponential (AWS study; PLAN-v5 §6.1), 1 s–60 s.
@@ -460,6 +543,12 @@ final class MessageService: ObservableObject {
     // MARK: Send
 
     func send(convID: String, text: String, replyTo: String? = nil) async {
+        if store.conversation(id: convID)?.isGroup == true {
+            var payload = InnerPayload(text: text)
+            payload.replyTo = replyTo
+            await sendGroupPayload(payload, kind: .text, convID: convID, text: text, attachmentJSON: nil)
+            return
+        }
         var payload = InnerPayload(text: text)
         payload.replyTo = replyTo
         await sendPayload(payload, kind: .text, convID: convID, text: text, attachmentJSON: nil)
@@ -474,6 +563,13 @@ final class MessageService: ObservableObject {
         convID: String, data: Data, name: String, mimeType: String,
         caption: String? = nil, durationMs: Int? = nil, replyTo: String? = nil
     ) async {
+        if store.conversation(id: convID)?.isGroup == true {
+            await sendGroupAttachment(
+                convID: convID, data: data, name: name, mimeType: mimeType,
+                caption: caption, durationMs: durationMs, replyTo: replyTo
+            )
+            return
+        }
         guard let conv = store.conversation(id: convID),
               let contact = store.contact(routingID: conv.peerRoutingID),
               let peerBundle = contact.identity,
@@ -642,8 +738,8 @@ final class MessageService: ObservableObject {
     /// owns a seq and a ratchet step, so it rides the same outbox and retry
     /// path as a message.
     @discardableResult
-    private func sendControl(_ payload: InnerPayload, convID: String) async -> QueuedEnvelope? {
-        guard let queued = enqueuePayload(payload, convID: convID),
+    private func sendControl(_ payload: InnerPayload, convID: String, contactOverride: Contact? = nil) async -> QueuedEnvelope? {
+        guard let queued = enqueuePayload(payload, convID: convID, contactOverride: contactOverride),
               let data = try? queued.envelope.encoded() else { return nil }
         store.commitOutgoingControl(
             messageID: queued.envelope.id, convID: convID, seq: queued.envelope.seq ?? 0,
@@ -674,7 +770,14 @@ final class MessageService: ObservableObject {
 
     /// Add (non-empty `emoji`) or remove a reaction to any message in the thread.
     func sendReaction(to messageID: String, emoji: String, convID: String) async {
-        await sendControl(InnerPayload(reaction: ReactionPayload(messageID: messageID, emoji: emoji)), convID: convID)
+        let payload = InnerPayload(reaction: ReactionPayload(messageID: messageID, emoji: emoji))
+        if store.conversation(id: convID)?.isGroup == true {
+            // Apply locally right away too, so our own reaction shows instantly.
+            store.setReaction(messageID: messageID, senderRoutingID: myRoutingID, emoji: emoji, ts: Double(nowMs))
+            await sendGroupControl(payload, convID: convID)
+            return
+        }
+        await sendControl(payload, convID: convID)
     }
 
     /// Replace the text of one of our messages. Shown at once; the edit
@@ -683,7 +786,12 @@ final class MessageService: ObservableObject {
         guard message.isOutgoing, message.kind == .text, message.deletedAt == nil,
               !newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         store.applyEdit(messageID: message.id, newText: newText, editedAt: Date().timeIntervalSince1970)
-        await sendControl(InnerPayload(edit: EditPayload(messageID: message.id, text: newText)), convID: message.conv)
+        let payload = InnerPayload(edit: EditPayload(messageID: message.id, text: newText))
+        if store.conversation(id: message.conv)?.isGroup == true {
+            await sendGroupControl(payload, convID: message.conv)
+            return
+        }
+        await sendControl(payload, convID: message.conv)
     }
 
     /// Withdraw one of our messages for everyone: a local tombstone now, the
@@ -691,7 +799,12 @@ final class MessageService: ObservableObject {
     func deleteForEveryone(_ message: Message) async {
         guard message.isOutgoing, message.deletedAt == nil else { return }
         store.applyRemoteDelete(messageID: message.id, at: Date().timeIntervalSince1970)
-        await sendControl(InnerPayload(delete: DeletePayload(messageID: message.id)), convID: message.conv)
+        let payload = InnerPayload(delete: DeletePayload(messageID: message.id))
+        if store.conversation(id: message.conv)?.isGroup == true {
+            await sendGroupControl(payload, convID: message.conv)
+            return
+        }
+        await sendControl(payload, convID: message.conv)
     }
 
     /// Change the thread's disappearing-message timer (0 = off). Applies here
@@ -703,7 +816,12 @@ final class MessageService: ObservableObject {
             text: Self.disappearNotice(seconds, byMe: true),
             incoming: false, ts: Date().timeIntervalSince1970 * 1000
         )
-        await sendControl(InnerPayload(disappear: DisappearingTimer(seconds: seconds)), convID: convID)
+        let payload = InnerPayload(disappear: DisappearingTimer(seconds: seconds))
+        if store.conversation(id: convID)?.isGroup == true {
+            await sendGroupControl(payload, convID: convID)
+            return
+        }
+        await sendControl(payload, convID: convID)
     }
 
     static func disappearNotice(_ seconds: Int, byMe: Bool) -> String {
@@ -747,9 +865,9 @@ final class MessageService: ObservableObject {
     /// Allocate the next seq, seal (binding the body to the envelope header
     /// when the peer advertises `aadBody`), sign, and attach the sealed
     /// notification preview. Nothing is persisted here — the caller commits.
-    private func enqueuePayload(_ payload: InnerPayload, convID: String) -> QueuedEnvelope? {
+    private func enqueuePayload(_ payload: InnerPayload, convID: String, contactOverride: Contact? = nil) -> QueuedEnvelope? {
         guard let conv = store.conversation(id: convID),
-              let contact = store.contact(routingID: conv.peerRoutingID),
+              let contact = contactOverride ?? store.contact(routingID: conv.peerRoutingID),
               let peerBundle = contact.identity else { return nil }
         guard !contact.isBlocked else { return nil }
 
@@ -796,7 +914,8 @@ final class MessageService: ObservableObject {
     /// it into the push; only the recipient's device can open it. Absent when
     /// the user turned previews off, and for payloads with nothing to preview.
     private func pushPreview(
-        for payload: InnerPayload, envelopeID: String, convID: String, peer: IdentityPublicBundle
+        for payload: InnerPayload, envelopeID: String, convID: String,
+        peer: IdentityPublicBundle, previewConv: String? = nil
     ) -> String? {
         guard store.setting(SettingKey.pushPreviews) != "0" else { return nil }
         let kind: PushPreview.Kind
@@ -811,10 +930,11 @@ final class MessageService: ObservableObject {
         // `conv` in the preview is OUR routing id (= the receiver's key for
         // this thread): conversation ids are local to each device, so the
         // receiver could not resolve its own thread from ours. A tap opens
-        // the conversation whose peer is this id.
+        // the conversation whose peer is this id. Group messages use the
+        // shared group id instead, which every member's device can resolve.
         let preview = PushPreviewCodec.make(
             id: envelopeID, sender: identity.alias.isEmpty ? "Meshage" : identity.alias,
-            conv: myRoutingID, kind: kind, text: payload.text
+            conv: previewConv ?? myRoutingID, kind: kind, text: payload.text
         )
         return try? PushPreviewCodec.seal(preview, to: peer, keystore: identity.keystore)
     }
@@ -989,14 +1109,12 @@ final class MessageService: ObservableObject {
     }
 
     private func noteDelivered(messageID: String, contact: Contact, endpoint: Endpoint?) {
-        store.markMessageState(messageID: messageID, state: .sent)
+        acceptEnvelope(id: messageID, state: .sent)
         if let endpoint {
             store.recordLastGood(routingID: contact.routingID, endpoint: endpoint)
             lastGood[contact.routingID] = endpoint
         }
         reachability[contact.routingID] = .direct(endpoint?.kind ?? .lan)
-        store.clearOutbox(messageID: messageID)
-        inFlight.remove(messageID)
     }
 
     /// Hand the sealed envelope to the contact's relay. Confirmation arrives
@@ -1004,28 +1122,38 @@ final class MessageService: ObservableObject {
     /// so a lost frame or a dead relay is retried, never silently "sent"
     /// (PLAN-v5 §4.1).
     private func sendViaRelay(_ envelope: Envelope, contact: Contact) async {
-        guard let relay = relayClient(for: contact) else {
+        let candidates = relayClients(for: contact)
+        guard !candidates.isEmpty else {
             Logger(subsystem: "app.meshage", category: "send")
                 .info("no relay configured — message queued in the outbox")
             return
         }
-        guard relay.state == .connected else {
-            relay.connect() // .connected event drains the outbox
-            return
+        // Failover: try every connected relay in card order (primary first),
+        // falling back to backups and finally our home relay.
+        var attempted = false
+        for relay in candidates where relay.state == .connected {
+            attempted = true
+            do {
+                try await relay.route(envelope)
+                inFlight.insert(envelope.id)
+                return
+            } catch {
+                continue
+            }
         }
-        do {
-            try await relay.route(envelope)
-            inFlight.insert(envelope.id)
-        } catch {
-            // Transient write failure: schedule an outbox retry.
+        if attempted {
             let delay = retryDelay(attempts: 1)
             store.updateOutbox(
                 messageID: envelope.id,
                 attempts: 1,
                 nextRetryAt: Date().timeIntervalSince1970 + delay,
-                error: error.localizedDescription
+                error: "relay write failed"
             )
             scheduleDrain(after: delay)
+        } else {
+            // Nothing connected yet: kick the primary; its .connected event
+            // drains the outbox (the row stays due now).
+            candidates.first?.connect()
         }
     }
 
@@ -1059,9 +1187,23 @@ final class MessageService: ObservableObject {
                 store.clearOutbox(messageID: item.messageID)
                 continue
             }
-            guard let conv = store.conversation(id: item.conv),
-                  let contact = store.contact(routingID: conv.peerRoutingID),
-                  !contact.isBlocked else {
+            guard let conv = store.conversation(id: item.conv) else {
+                store.clearOutbox(messageID: item.messageID)
+                continue
+            }
+            // Group fan-out rows carry the member's envelope; resolve the
+            // recipient from `envelope.to` (the group member) instead of the
+            // conversation's peer (groups have none).
+            let contact: Contact?
+            if conv.isGroup {
+                contact = envelope.to
+                    .flatMap { IdentityPublicBundle(base64: $0) }
+                    .flatMap { $0.fingerprint?.hexString }
+                    .flatMap { store.memberContact(routingID: $0, in: conv) }
+            } else {
+                contact = store.contact(routingID: conv.peerRoutingID)
+            }
+            guard let contact, !contact.isBlocked else {
                 store.clearOutbox(messageID: item.messageID)
                 continue
             }
@@ -1075,31 +1217,47 @@ final class MessageService: ObservableObject {
                 }
             }
 
-            guard let relay = relayClient(for: contact), relay.state == .connected else {
-                inFlight.remove(item.messageID)
-                continue // wait for the .connected event instead of churning
-            }
-            let relayKey = relay.baseURL.absoluteString
-            guard !backoffRelays.contains(relayKey) else {
+            // Failover order for this contact: their card relays, then home.
+            let candidates = relayClients(for: contact)
+            guard !candidates.isEmpty else {
                 inFlight.remove(item.messageID)
                 continue
             }
-            do {
-                try await relay.route(envelope)
-                // Stays in outbox + inFlight until relayReceived / error.
-            } catch {
+            let connected = candidates.filter { $0.state == .connected && !backoffRelays.contains($0.baseURL.absoluteString) }
+            if connected.isEmpty {
+                // Wait for a .connected event instead of churning; kick the
+                // first not-yet-connected relay so one is on its way.
+                candidates.first(where: { $0.state != .connected && $0.state != .connecting })?.connect()
                 inFlight.remove(item.messageID)
-                let attempts = item.attempts + 1
-                let delay = retryDelay(attempts: attempts)
-                store.updateOutbox(
-                    messageID: item.messageID,
-                    attempts: attempts,
-                    nextRetryAt: Date().timeIntervalSince1970 + delay,
-                    error: error.localizedDescription
-                )
-                backoffRelays.insert(relayKey) // relay write failed — back off, don't hammer
-                scheduleDrain(after: delay)
+                continue
             }
+            var routed = false
+            var lastError: String?
+            var failedRelayKey: String?
+            for relay in connected {
+                let relayKey = relay.baseURL.absoluteString
+                do {
+                    try await relay.route(envelope)
+                    // Stays in outbox + inFlight until relayReceived / error.
+                    routed = true
+                    break
+                } catch {
+                    lastError = error.localizedDescription
+                    failedRelayKey = relayKey
+                }
+            }
+            if routed { continue }
+            inFlight.remove(item.messageID)
+            let attempts = item.attempts + 1
+            let delay = retryDelay(attempts: attempts)
+            store.updateOutbox(
+                messageID: item.messageID,
+                attempts: attempts,
+                nextRetryAt: Date().timeIntervalSince1970 + delay,
+                error: lastError ?? "relay write failed"
+            )
+            if let failedRelayKey { backoffRelays.insert(failedRelayKey) } // don't hammer a dead relay this round
+            scheduleDrain(after: delay)
         }
     }
 
@@ -1180,10 +1338,22 @@ final class MessageService: ObservableObject {
             //    get no storage, no surface. Over the relay the copy is acked
             //    so it stops coming back; the relay-side blocklist drops the
             //    next one at the door.
+            //    A sender who is not a contact but shares a group with us is a
+            //    known group member: accept their group payloads (and create
+            //    the hidden pairwise ratchet row they ride on).
+            let resolvedContact: Contact?
+            if let contact {
+                resolvedContact = contact
+            } else if let member = store.memberContact(routingID: senderRoutingID) {
+                _ = store.ensureRatchetConversation(peerRoutingID: senderRoutingID)
+                resolvedContact = member
+            } else {
+                resolvedContact = nil
+            }
             let handled: Bool
-            if let contact, !contact.isBlocked {
-                handled = await handleContentEnvelope(envelope, senderBundle: senderBundle, senderRoutingID: senderRoutingID, contact: contact)
-            } else if contact == nil {
+            if let resolvedContact, !resolvedContact.isBlocked {
+                handled = await handleContentEnvelope(envelope, senderBundle: senderBundle, senderRoutingID: senderRoutingID, contact: resolvedContact)
+            } else if resolvedContact == nil {
                 handled = await handleUnknownSender(envelope, senderBundle: senderBundle, senderRoutingID: senderRoutingID)
             } else {
                 handled = true
@@ -1227,9 +1397,7 @@ final class MessageService: ObservableObject {
     private func handleDirectAck(_ envelope: Envelope) {
         directAcked.insert(envelope.id)
         resolveDirectAck(envelope.id)
-        store.markMessageState(messageID: envelope.id, state: .sent)
-        store.clearOutbox(messageID: envelope.id)
-        inFlight.remove(envelope.id)
+        acceptEnvelope(id: envelope.id, state: .sent)
     }
 
     /// Ack a consumed envelope: relay ack frame (deletes the inbox row) or
@@ -1438,6 +1606,66 @@ final class MessageService: ObservableObject {
             store.addCapability(Capability.aadBody, to: senderRoutingID)
         }
 
+        let now = Date().timeIntervalSince1970
+        let eventTs = Double(envelope.ts ?? nowMs)
+
+        // Group membership / name sync arrives as a control payload on the
+        // sender's pairwise ratchet: apply it to the group store (creating the
+        // local group thread for a new member) and advance the ratchet only.
+        if payload.kind == .groupInfo, let info = payload.group {
+            var newWatermark = conv.recvSeqWatermark
+            var newChain: Data?
+            if !isEndpointUpdate {
+                let advanced = advanceWatermark(conv: conv, upto: incomingSeq, session: session)
+                newWatermark = advanced.watermark
+                newChain = advanced.chain
+            }
+            _ = try? await store.database.dbWriter.write { db in
+                guard var updated = try Conversation.fetchOne(db, key: conv.id) else { return }
+                if let newChain, updated.recvSeqWatermark == conv.recvSeqWatermark, newWatermark > updated.recvSeqWatermark {
+                    updated.recvSeqWatermark = newWatermark
+                    updated.recvChain = newChain.base64EncodedString()
+                    try updated.save(db)
+                }
+            }
+            if let applied = store.applyGroupInfo(info, senderRoutingID: senderRoutingID, ts: eventTs) {
+                let senderName = store.memberAlias(routingID: senderRoutingID, in: applied.conversation)
+                if applied.created {
+                    store.appendSystem(
+                        convID: applied.conversation.id, id: "group-add-\(envelope.id)",
+                        text: "\(senderName) added you to “\(applied.conversation.title)”",
+                        incoming: true, ts: eventTs
+                    )
+                } else if applied.changed {
+                    store.appendSystem(
+                        convID: applied.conversation.id, id: "group-update-\(envelope.id)",
+                        text: "\(senderName) updated the group",
+                        incoming: true, ts: eventTs
+                    )
+                }
+            }
+            return true
+        }
+
+        // Where does this payload land? Group-scoped payloads (payload.groupID)
+        // go to the group conversation named by that id; everything else stays
+        // in the 1:1 thread with the sender. Ratchet state always lives on the
+        // 1:1 conversation row with the sender.
+        var targetConv = conv
+        var wireID: String? = nil
+        var rowID = envelope.id
+        if let groupID = payload.groupID, !groupID.isEmpty {
+            guard let groupConv = store.groupConversation(groupID: groupID) else {
+                // Group state hasn't reached us (missed group-info): consume the
+                // envelope so the relay stops redelivering it.
+                return true
+            }
+            targetConv = groupConv
+            wireID = envelope.id
+            rowID = payload.groupMessageID ?? envelope.id
+            if store.message(id: rowID) != nil { return true }
+        }
+
         // Advance the watermark over every position now known, and persist
         // the message, in one transaction. A late gap message never moves the
         // watermark past a still-missing position (PLAN-v5 R10).
@@ -1452,13 +1680,12 @@ final class MessageService: ObservableObject {
         // Text, attachments and kinds this build cannot name get a row;
         // control payloads (reaction, edit, delete, …) only move the ratchet.
         let visible = messageKind(for: payload) != .system || !payload.kind.isKnown
-        let now = Date().timeIntervalSince1970
         let message: Message? = visible ? Message(
-            id: envelope.id,
-            conv: conv.id,
+            id: rowID,
+            conv: targetConv.id,
             senderRoutingID: senderRoutingID,
             seq: incomingSeq,
-            ts: Double(envelope.ts ?? nowMs),
+            ts: eventTs,
             kind: messageKind(for: payload),
             text: payloadText(payload),
             attachmentJSON: payload.attachment.flatMap {
@@ -1468,22 +1695,24 @@ final class MessageService: ObservableObject {
             direction: "in",
             state: "delivered",
             receivedAt: now,
-            replyTo: payload.replyTo
+            replyTo: payload.replyTo,
+            wireID: wireID
         ) : nil
         let bumpsUnread = payload.kind == .text || payload.kind == .attachmentMeta
         _ = try? await store.database.dbWriter.write { db in
-            guard var updated = try Conversation.fetchOne(db, key: conv.id) else { return }
             // Only from the watermark we read: never backward, and never over
             // a concurrent writer's newer position.
-            if let newChain, updated.recvSeqWatermark == conv.recvSeqWatermark, newWatermark > updated.recvSeqWatermark {
-                updated.recvSeqWatermark = newWatermark
-                updated.recvChain = newChain.base64EncodedString()
+            if let newChain, var ratchet = try Conversation.fetchOne(db, key: conv.id),
+               ratchet.recvSeqWatermark == conv.recvSeqWatermark, newWatermark > ratchet.recvSeqWatermark {
+                ratchet.recvSeqWatermark = newWatermark
+                ratchet.recvChain = newChain.base64EncodedString()
+                try ratchet.save(db)
             }
-            if message != nil {
-                updated.lastMessageAt = now
-                if bumpsUnread { updated.unreadCount += 1 }
+            if message != nil, var target = try Conversation.fetchOne(db, key: targetConv.id) {
+                target.lastMessageAt = now
+                if bumpsUnread { target.unreadCount += 1 }
+                try target.save(db)
             }
-            try updated.save(db)
             if var saved = message { try saved.save(db) }
         }
 
@@ -1511,33 +1740,33 @@ final class MessageService: ObservableObject {
         case .delete:
             // Only the author may withdraw a message.
             if let target = payload.delete?.messageID, let row = store.message(id: target),
-               row.conv == conv.id, row.senderRoutingID == senderRoutingID {
-                store.applyRemoteDelete(messageID: target, at: Double(envelope.ts ?? 0))
+               row.conv == targetConv.id, row.senderRoutingID == senderRoutingID {
+                store.applyRemoteDelete(messageID: target, at: eventTs)
             }
         case .edit:
             if let edit = payload.edit, let row = store.message(id: edit.messageID),
-               row.conv == conv.id, row.senderRoutingID == senderRoutingID {
-                store.applyEdit(messageID: edit.messageID, newText: edit.text, editedAt: Double(envelope.ts ?? 0))
+               row.conv == targetConv.id, row.senderRoutingID == senderRoutingID {
+                store.applyEdit(messageID: edit.messageID, newText: edit.text, editedAt: eventTs)
             }
         case .disappear:
             if let timer = payload.disappear {
-                store.setDisappearSeconds(convID: conv.id, seconds: timer.seconds)
+                store.setDisappearSeconds(convID: targetConv.id, seconds: timer.seconds)
                 store.appendSystem(
-                    convID: conv.id, id: "disappear-\(envelope.id)",
+                    convID: targetConv.id, id: "disappear-\(envelope.id)",
                     text: Self.disappearNotice(timer.seconds, byMe: false),
-                    incoming: true, ts: Double(envelope.ts ?? 0)
+                    incoming: true, ts: eventTs
                 )
             }
         case .identityHandoff:
             if let handoff = payload.handoff {
-                applyHandoff(handoff, convID: conv.id, senderRoutingID: senderRoutingID, ts: Double(envelope.ts ?? 0))
+                applyHandoff(handoff, convID: conv.id, senderRoutingID: senderRoutingID, ts: eventTs)
             }
         case .profile:
             if let profile = payload.profile {
                 store.updateProfile(routingID: senderRoutingID, alias: profile.alias, bio: profile.bio)
             }
         case .groupInfo:
-            break // fan-out groups: membership sync is handled by the group store
+            break // handled above
         default:
             break
         }
@@ -1729,8 +1958,10 @@ final class MessageService: ObservableObject {
         if !blob.downloaded.contains(blobID) {
             guard let message = store.attachmentMessage(blobID: blobID),
                   let meta = message.attachmentMeta,
-                  let peer = store.contact(routingID: message.senderRoutingID)?.identity,
                   let ciphertext = ChunkRegistry.shared.assembled(blobID) else { return }
+            // Group attachments carry a random content key, so the sender's
+            // bundle is only needed for legacy pairwise-key attachments.
+            let peer = store.memberContact(routingID: message.senderRoutingID)?.identity
             let hex = Data(SHA256.hash(data: ciphertext)).hexString
             guard hex == meta.sha256.lowercased() else {
                 blob.markFailed(blobID)
@@ -1770,15 +2001,29 @@ final class MessageService: ObservableObject {
     /// cross-relay client): wait briefly for `.connected` instead of dropping
     /// the frame into a socket that does not exist yet.
     private func routeViaRelay(_ envelope: Envelope, relay: RelayClient, wait: Duration = .seconds(3)) async {
-        if relay.state != .connected {
+        await routeViaRelay(envelope, relays: [relay], wait: wait)
+    }
+
+    /// Route through the first relay in failover order that accepts the frame
+    /// (waiting briefly for lazily created cross-relay clients to connect).
+    private func routeViaRelay(_ envelope: Envelope, relays: [RelayClient], wait: Duration = .seconds(3)) async {
+        guard !relays.isEmpty else { return }
+        let deadline = ContinuousClock.now + wait
+        for relay in relays where relay.state != .connected {
             relay.connect()
-            let deadline = ContinuousClock.now + wait
-            while relay.state != .connected, ContinuousClock.now < deadline, !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(50))
+        }
+        while ContinuousClock.now < deadline, !Task.isCancelled {
+            if relays.contains(where: { $0.state == .connected }) { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        for relay in relays where relay.state == .connected {
+            do {
+                try await relay.route(envelope)
+                return
+            } catch {
+                continue
             }
         }
-        guard relay.state == .connected else { return }
-        try? await relay.route(envelope)
     }
 
     /// One sealed receipt covering many messages: `.receipt` envelope type,
@@ -1800,8 +2045,9 @@ final class MessageService: ObservableObject {
         )
         try? env.sign(with: identity.keystore)
         if await sendDirect(env, contact: contact, waitAck: false).connected { return }
-        guard let relay = relayClient(for: contact) else { return }
-        await routeViaRelay(env, relay: relay)
+        let relays = relayClients(for: contact)
+        guard !relays.isEmpty else { return }
+        await routeViaRelay(env, relays: relays)
     }
 
     /// Incoming `.receipt`: v5 sealed form first, legacy unsealed direct form
@@ -1811,10 +2057,11 @@ final class MessageService: ObservableObject {
            let session = try? identity.session(with: senderBundle, context: "receipts/\(senderRoutingID)"),
            let payload = try? session.openPayload(body, chainKey: session.initialChainKey),
            let receipt = payload.receipt {
-            store.markMessageStates(
-                messageIDs: receipt.allMessageIDs,
-                state: receipt.state == .read ? .read : .delivered
-            )
+            let state: MessageDeliveryState = receipt.state == .read ? .read : .delivered
+            store.markMessageStates(messageIDs: receipt.allMessageIDs, state: state)
+            // Group copies are named by their per-member envelope id: map each
+            // back to the canonical group message and advance it too.
+            store.applyGroupReceipts(envelopeIDs: receipt.allMessageIDs, state: state)
             return
         }
         handleReceipt(envelope)
@@ -1826,6 +2073,7 @@ final class MessageService: ObservableObject {
               let payload = try? JSONDecoder().decode(ReceiptPayload.self, from: body) else { return }
         let state: MessageDeliveryState = payload.state == .read ? .read : .delivered
         store.markMessageStates(messageIDs: payload.allMessageIDs, state: state)
+        store.applyGroupReceipts(envelopeIDs: payload.allMessageIDs, state: state)
     }
 
     /// Mark a conversation read and send ONE read receipt covering every
@@ -1833,8 +2081,21 @@ final class MessageService: ObservableObject {
     /// sealed via the relay (relays see only opaque receipts, PLAN-v5 §6.3).
     func markConversationRead(convID: String) {
         store.markRead(convID: convID)
+        guard let conv = store.conversation(id: convID) else { return }
+        if conv.isGroup {
+            // Group threads: mark every unread incoming row read, then send one
+            // receipt per sender naming the per-member envelope ids they sent.
+            let wire = store.groupIncomingWireIDs(convID: convID)
+            guard store.setting(SettingKey.readReceipts) != "0", !wire.isEmpty else { return }
+            var bySender: [String: [String]] = [:]
+            for entry in wire { bySender[entry.senderRoutingID, default: []].append(entry.wireID) }
+            for (sender, ids) in bySender {
+                guard let contact = store.memberContact(routingID: sender, in: conv) else { continue }
+                Task { await sendReceipt(to: contact, ids: ids, state: .read) }
+            }
+            return
+        }
         guard store.setting(SettingKey.readReceipts) != "0",
-              let conv = store.conversation(id: convID),
               let contact = store.contact(routingID: conv.peerRoutingID),
               !contact.isBlocked else { return }
         let ids = store.markIncomingRead(convID: convID)
@@ -1846,7 +2107,7 @@ final class MessageService: ObservableObject {
     /// relay frame (never stored, never pushed). Throttled — the relay meters
     /// ephemeral frames per identity.
     func setTyping(convID: String) {
-        guard let conv = store.conversation(id: convID),
+        guard let conv = store.conversation(id: convID), !conv.isGroup,
               let contact = store.contact(routingID: conv.peerRoutingID),
               let peerBundle = contact.identity,
               !contact.isBlocked else { return }
@@ -1866,6 +2127,35 @@ final class MessageService: ObservableObject {
             } else {
                 try? await relayClient(for: contact)?.sendEphemeral(env)
             }
+        }
+    }
+
+    /// Send a signed abuse report to our relay operator naming `routingID` and
+    /// the envelope ids of their recent messages (no message content). Returns
+    /// whether the frame was handed to a connected relay.
+    @discardableResult
+    func reportAbuse(routingID: String, reason: String? = nil) async -> Bool {
+        guard let relay = relayClient else { return false }
+        if relay.state != .connected {
+            relay.connect()
+            for _ in 0..<12 {
+                if relay.state == .connected { break }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+        guard relay.state == .connected else { return false }
+        var ids: [String] = []
+        if let conv = store.conversation(peerRoutingID: routingID) {
+            ids = store.messages(in: conv.id)
+                .filter { !$0.isOutgoing && $0.kind != .system && $0.kind != .gap }
+                .suffix(50)
+                .map { $0.wireID ?? $0.id }
+        }
+        do {
+            try await relay.sendReport(RelayReportRequest(accused: routingID, messageIDs: ids, reason: reason ?? "abuse"))
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -1909,9 +2199,322 @@ final class MessageService: ObservableObject {
             )
             try? env.sign(with: identity.keystore)
             if await sendDirect(env, contact: contact, waitAck: false).connected { continue }
-            guard let relay = relayClient(for: contact) else { continue }
-            await routeViaRelay(env, relay: relay, wait: .seconds(1))
+            let relays = relayClients(for: contact)
+            guard !relays.isEmpty else { continue }
+            await routeViaRelay(env, relays: relays, wait: .seconds(1))
         }
+    }
+
+    // MARK: Groups (M4 — fan-out over pairwise ratchets)
+
+    /// Create a fan-out group with the chosen contacts (creator included;
+    /// total capped at `GroupLimits.maxMembers`). The membership state is
+    /// sealed pairwise to every member over the existing 1:1 ratchets.
+    /// Returns the new group conversation id.
+    @discardableResult
+    func createGroup(name: String, memberRoutingIDs: [String]) async -> String? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var seen = Set<String>()
+        let contacts: [Contact] = memberRoutingIDs.compactMap { id in
+            guard id != myRoutingID, seen.insert(id).inserted,
+                  let contact = store.contact(routingID: id), !contact.isBlocked else { return nil }
+            return contact
+        }
+        let capped = Array(contacts.prefix(GroupLimits.maxMembers - 1))
+        guard !capped.isEmpty else { return nil }
+
+        let myAlias = identity.alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        let me = GroupMember(
+            routingID: myRoutingID,
+            alias: myAlias.isEmpty ? "Me" : myAlias,
+            bundle: identity.bundle.base64,
+            relay: homeRelayURL
+        )
+        let members: [GroupMember] = [me] + capped.map { contact in
+            GroupMember(
+                routingID: contact.routingID,
+                alias: contact.displayName,
+                bundle: contact.bundle,
+                relay: contact.relayURL
+            )
+        }
+        guard let conv = store.createGroup(name: trimmed, members: members), let groupID = conv.groupID else { return nil }
+        let info = GroupInfoPayload(
+            id: groupID,
+            revision: conv.groupRevision,
+            name: conv.title,
+            members: members.map { .init(alias: $0.alias, pub: $0.bundle, relay: $0.relay) }
+        )
+        store.appendSystem(
+            convID: conv.id, id: "group-created-\(UUID().uuidString)",
+            text: "You created “\(conv.title)”", incoming: false,
+            ts: Date().timeIntervalSince1970 * 1000
+        )
+        await sendGroupInfo(info, to: capped)
+        return conv.id
+    }
+
+    /// Rename a group: bump the revision locally and fan the new state out to
+    /// every other member. Any member may rename (revisions are monotonic).
+    func renameGroup(convID: String, name: String) async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let conv = store.conversation(id: convID), conv.isGroup,
+              let groupID = conv.groupID else { return }
+        let revision = conv.groupRevision + 1
+        let info = GroupInfoPayload(
+            id: groupID,
+            revision: revision,
+            name: String(trimmed.prefix(64)),
+            members: conv.groupMembers.map { .init(alias: $0.alias, pub: $0.bundle, relay: $0.relay) }
+        )
+        guard let applied = store.applyGroupInfo(
+            info, senderRoutingID: myRoutingID, ts: Date().timeIntervalSince1970 * 1000
+        ), applied.changed else { return }
+        store.appendSystem(
+            convID: convID, id: "group-rename-\(UUID().uuidString)",
+            text: "You renamed the group to “\(applied.conversation.title)”", incoming: false,
+            ts: Date().timeIntervalSince1970 * 1000
+        )
+        let others = applied.conversation.groupMembers
+            .filter { $0.routingID != myRoutingID }
+            .compactMap { store.memberContact(routingID: $0.routingID, in: applied.conversation) }
+        await sendGroupInfo(info, to: others)
+    }
+
+    /// Leave a group on this device (history and thread are removed locally).
+    func leaveGroup(convID: String) {
+        store.leaveGroup(convID: convID)
+    }
+
+    /// Fan `group-info` out pairwise: each recipient gets it as a control
+    /// payload on their existing 1:1 ratchet (or hidden ratchet row).
+    private func sendGroupInfo(_ info: GroupInfoPayload, to contacts: [Contact]) async {
+        let payload = InnerPayload(group: info)
+        for contact in contacts {
+            let memberConv = store.conversation(peerRoutingID: contact.routingID)
+                ?? store.ensureRatchetConversation(peerRoutingID: contact.routingID)
+            guard let memberConv else { continue }
+            await sendControl(payload, convID: memberConv.id, contactOverride: contact)
+        }
+    }
+
+    /// Seal one group payload for every member (except self) over each
+    /// member's own pairwise ratchet. Advances nothing in the DB — the caller
+    /// commits the returned drafts with the message in one transaction.
+    private func sealGroupEnvelopes(
+        _ payload: InnerPayload, conv: Conversation, ts: Int
+    ) -> [(envelope: Envelope, contact: Contact, draft: GroupFanoutDraft)] {
+        guard let groupID = conv.groupID, !groupID.isEmpty else { return [] }
+        var out: [(envelope: Envelope, contact: Contact, draft: GroupFanoutDraft)] = []
+        for member in conv.groupMembers where member.routingID != myRoutingID {
+            guard let bundle = member.identity,
+                  let contact = store.memberContact(routingID: member.routingID, in: conv),
+                  let memberConv = store.ensureRatchetConversation(peerRoutingID: member.routingID),
+                  let (seq, previousChain) = store.reserveOutgoing(convID: memberConv.id) else { continue }
+            guard let session = try? identity.session(with: bundle, context: myRoutingID) else {
+                store.releaseOutgoing(convID: memberConv.id, previousChain: previousChain)
+                continue
+            }
+            let chainKey = previousChain.map(PairwiseSession.nextChainKey) ?? session.initialChainKey
+            var envelope = Envelope(
+                type: .msg,
+                to: bundle.base64,
+                conv: groupID,
+                seq: seq,
+                ts: ts,
+                sender: identity.bundle.base64
+            )
+            let bindsHeader = contact.capabilities.supports(Capability.aadBody)
+            let aad = bindsHeader ? (try? envelope.headerBytes()) : nil
+            guard let body = try? session.seal(payload: payload, chainKey: chainKey, aad: aad) else {
+                store.releaseOutgoing(convID: memberConv.id, previousChain: previousChain)
+                continue
+            }
+            envelope.body = body
+            do {
+                try envelope.sign(with: identity.keystore)
+            } catch {
+                store.releaseOutgoing(convID: memberConv.id, previousChain: previousChain)
+                continue
+            }
+            envelope.push = pushPreview(
+                for: payload, envelopeID: envelope.id, convID: conv.id,
+                peer: bundle, previewConv: groupID
+            )
+            guard let data = try? envelope.encoded() else {
+                store.releaseOutgoing(convID: memberConv.id, previousChain: previousChain)
+                continue
+            }
+            let draft = GroupFanoutDraft(
+                envelopeID: envelope.id,
+                memberRoutingID: member.routingID,
+                memberConvID: memberConv.id,
+                seq: seq,
+                nextChain: chainKey.base64EncodedString(),
+                envelopeData: data
+            )
+            out.append((envelope, contact, draft))
+        }
+        return out
+    }
+
+    /// Send a group message/attachment: one sealed copy per member, one row in
+    /// the group thread (id = canonical `groupMessageID` shared by all copies).
+    @discardableResult
+    private func sendGroupPayload(
+        _ payload: InnerPayload, kind: Message.Kind, convID: String,
+        text: String?, attachmentJSON: String?,
+        replacingPlaceholder placeholderID: String? = nil
+    ) async -> SentVia {
+        guard let conv = store.conversation(id: convID), conv.isGroup, let groupID = conv.groupID else {
+            return .queued
+        }
+        let canonicalID = payload.groupMessageID ?? UUID().uuidString.lowercased()
+        var stamped = payload
+        stamped.groupID = groupID
+        stamped.groupMessageID = canonicalID
+        let ts = nowMs
+        let sealed = sealGroupEnvelopes(stamped, conv: conv, ts: ts)
+        guard !sealed.isEmpty else {
+            if let placeholderID { store.markMessageState(messageID: placeholderID, state: .failed) }
+            return .queued
+        }
+        let message = Message(
+            id: canonicalID,
+            conv: convID,
+            senderRoutingID: myRoutingID,
+            seq: 0,
+            ts: Double(ts),
+            kind: kind,
+            text: text,
+            attachmentJSON: attachmentJSON,
+            callJSON: nil,
+            direction: "out",
+            state: MessageDeliveryState.sending.rawValue,
+            receivedAt: Date().timeIntervalSince1970,
+            replyTo: stamped.replyTo
+        )
+        store.commitGroupFanout(
+            convID: convID, message: message, drafts: sealed.map(\.draft),
+            replacingPlaceholder: placeholderID
+        )
+        Haptics.messageSent()
+        var viaRelay = false
+        for item in sealed {
+            let via = await dispatch(item.envelope, contact: item.contact)
+            if via == .relay { viaRelay = true }
+        }
+        return viaRelay ? .relay : .queued
+    }
+
+    /// Fan a control payload (reaction, edit, delete, timer change) out to
+    /// every member; no local bubble row, but the ratchet steps and outbox
+    /// rows are persisted like any message.
+    @discardableResult
+    private func sendGroupControl(_ payload: InnerPayload, convID: String) async -> Bool {
+        guard let conv = store.conversation(id: convID), conv.isGroup, let groupID = conv.groupID else { return false }
+        var stamped = payload
+        stamped.groupID = groupID
+        let sealed = sealGroupEnvelopes(stamped, conv: conv, ts: nowMs)
+        guard !sealed.isEmpty else { return false }
+        store.commitGroupControlFanout(convID: convID, drafts: sealed.map(\.draft))
+        for item in sealed {
+            _ = await dispatch(item.envelope, contact: item.contact)
+        }
+        return true
+    }
+
+    /// Group attachment: encrypt once under a fresh random content key, upload
+    /// the ciphertext to every distinct relay the members use (so each member
+    /// can fetch from their own home relay), then announce the metadata with
+    /// the key sealed inside every member's copy.
+    private func sendGroupAttachment(
+        convID: String, data: Data, name: String, mimeType: String,
+        caption: String?, durationMs: Int?, replyTo: String?
+    ) async {
+        guard let conv = store.conversation(id: convID), conv.isGroup else { return }
+        let blobID = UUID().uuidString.lowercased()
+        let now = Date().timeIntervalSince1970
+        let placeholderID = "att-\(blobID)"
+        let captionText = (caption?.isEmpty == false) ? caption : nil
+
+        let meta: AttachmentMeta
+        let ciphertext: Data
+        do {
+            let contentKey = BlobCrypto.randomContentKey()
+            ciphertext = try BlobCrypto.encrypt(data, key: contentKey)
+            meta = AttachmentMeta(
+                blobID: blobID,
+                name: name,
+                mimeType: mimeType,
+                size: data.count,
+                sha256: Data(SHA256.hash(data: ciphertext)).hexString,
+                key: BlobCrypto.base64(contentKey),
+                durationMs: durationMs
+            )
+        } catch {
+            Logger(subsystem: "app.meshage", category: "send")
+                .error("group attachment encryption failed: \(String(describing: error), privacy: .public)")
+            Haptics.error()
+            return
+        }
+        let attachmentJSON = (try? JSONEncoder().encode(meta)).flatMap { String(data: $0, encoding: .utf8) }
+        store.commitAttachmentPlaceholder(
+            convID: convID,
+            message: Message(
+                id: placeholderID,
+                conv: convID,
+                senderRoutingID: myRoutingID,
+                seq: 0,
+                ts: now * 1000,
+                kind: .attachment,
+                text: captionText,
+                attachmentJSON: attachmentJSON,
+                callJSON: nil,
+                direction: "out",
+                state: MessageDeliveryState.sending.rawValue,
+                receivedAt: now,
+                replyTo: replyTo
+            )
+        )
+
+        // Upload once per distinct relay among the members (recipient on that
+        // relay for content-bound auth). Any success is enough for that
+        // relay's members to fetch.
+        var uploadedRelays = Set<String>()
+        var anyUpload = false
+        for member in conv.groupMembers where member.routingID != myRoutingID {
+            guard let bundle = member.identity,
+                  let contact = store.memberContact(routingID: member.routingID, in: conv),
+                  let relay = relayClient(for: contact) else { continue }
+            let key = relay.baseURL.absoluteString
+            guard uploadedRelays.insert(key).inserted else { continue }
+            do {
+                try await blob.upload(
+                    ciphertext, blobID: blobID, relay: relay,
+                    recipient: bundle, progressKey: placeholderID
+                )
+                anyUpload = true
+            } catch {
+                Logger(subsystem: "app.meshage", category: "send")
+                    .error("group blob upload failed on \(key, privacy: .public): \(String(describing: error), privacy: .public)")
+            }
+        }
+        guard anyUpload else {
+            store.markMessageState(messageID: placeholderID, state: .failed)
+            Haptics.error()
+            return
+        }
+        cacheSentAttachment(data, blobID: blobID)
+        var payload = InnerPayload(attachment: meta)
+        payload.replyTo = replyTo
+        if let caption, !caption.isEmpty { payload.text = caption }
+        await sendGroupPayload(
+            payload, kind: .attachment, convID: convID,
+            text: captionText, attachmentJSON: attachmentJSON,
+            replacingPlaceholder: placeholderID
+        )
     }
 }
 

@@ -7,10 +7,13 @@ struct SettingsView: View {
     @EnvironmentObject private var identity: IdentityManager
     @EnvironmentObject private var messages: MessageService
     @EnvironmentObject private var theme: ThemeManager
+    @EnvironmentObject private var appLock: AppLockManager
 
     /// Mirrors `MediaQuality.settingKey` so the checkmark updates immediately
     /// (settings writes do not publish through the store).
     @State private var mediaQuality: MediaQuality = .balanced
+    @State private var appLockError: String?
+    @State private var appLockBusy = false
 
     var body: some View {
         NavigationStack {
@@ -92,6 +95,23 @@ struct SettingsView: View {
                                 set: { store.setSetting(SettingKey.pushPreviews, $0 ? nil : "0") }
                             )
                         )
+                        SettingsDivider()
+                        SettingsToggleRow(
+                            title: "App lock",
+                            detail: "Require Face ID or your device passcode to open Meshage. Content is also hidden in the app switcher.",
+                            isOn: Binding(
+                                get: { appLock.isEnabled },
+                                set: { newValue in
+                                    guard !appLockBusy else { return }
+                                    appLockBusy = true
+                                    Task { @MainActor in
+                                        _ = await appLock.setEnabled(newValue)
+                                        appLockBusy = false
+                                        if let error = appLock.lastError { appLockError = error }
+                                    }
+                                }
+                            )
+                        )
                     }
 
                     SettingsSectionLabel(text: "Media quality")
@@ -130,6 +150,20 @@ struct SettingsView: View {
                     }
                     SettingsFooter(text: "Photos and videos are compressed on this device before they are encrypted and sent. Full quality sends the originals and is slowest.")
 
+                    SettingsSectionLabel(text: "Help & safety")
+                    SettingsCard {
+                        Link(destination: URL(string: "https://github.com/dagmar-lewis/meshage/blob/main/docs/privacy.md")!) {
+                            SettingsRow(icon: "hand.raised", title: "Privacy policy")
+                        }
+                        .buttonStyle(RowButtonStyle())
+                        SettingsDivider()
+                        Link(destination: URL(string: "https://github.com/dagmar-lewis/meshage/issues")!) {
+                            SettingsRow(icon: "questionmark.circle", title: "Support & feedback")
+                        }
+                        .buttonStyle(RowButtonStyle())
+                    }
+                    SettingsFooter(text: "Block or report someone from their profile → Safety. Meshage collects no data; relays only ever see encrypted messages and routing metadata.")
+
                     SettingsSectionLabel(text: "About")
                     SettingsCard {
                         HStack {
@@ -159,6 +193,17 @@ struct SettingsView: View {
             .background(Palette.background)
             .navigationTitle("Settings")
             .onAppear { mediaQuality = MediaQuality.current(from: store) }
+            .alert(
+                "App lock",
+                isPresented: Binding(
+                    get: { appLockError != nil },
+                    set: { if !$0 { appLockError = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) { appLockError = nil }
+            } message: {
+                Text(appLockError ?? "")
+            }
             .navigationDestination(for: String.self) { value in
                 switch value {
                 case "identity": IdentitySettingsView()
@@ -514,7 +559,11 @@ struct RelaySettingsView: View {
     @EnvironmentObject private var store: ChatStore
     @EnvironmentObject private var messages: MessageService
     @State private var relayURL = ""
+    @State private var backupText = ""
     @State private var confirmResetPin = false
+    @State private var health: RelayHealthResult?
+    @State private var isTesting = false
+    @State private var showInvite = false
 
     var body: some View {
         SettingsDetailScroll {
@@ -562,12 +611,83 @@ struct RelaySettingsView: View {
                 }
             }
 
+            SettingsSectionLabel(text: "Backup relays")
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                TextField("backup.example.com, one per line", text: $backupText, axis: .vertical)
+                    .lineLimit(2...4)
+                    .keyboardType(.URL)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .font(Theme.Mono.font(.footnote, weight: .medium))
+                    .foregroundStyle(Palette.textPrimary)
+                    .padding(Theme.Space.sm)
+                    .background(Palette.surfaceSunken, in: RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
+                if !invalidBackups.isEmpty {
+                    Text("Not a valid relay address: \(invalidBackups.joined(separator: ", "))")
+                        .font(.footnote)
+                        .foregroundStyle(Palette.unreachable)
+                }
+                Button("Save backup relays") {
+                    saveBackups()
+                }
+                .buttonStyle(SecondaryButtonStyle())
+                .disabled(!invalidBackups.isEmpty)
+                .padding(.top, Theme.Space.xxs)
+            }
+            .padding(Theme.Space.md)
+            .cardSurface(radius: Theme.Radius.lg)
+            SettingsFooter(text: "Failover order: senders try the relays on your contact card (primary first, then these backups) and finally their own relay. Your device also connects and pulls from every backup relay, so mail sent there still arrives.")
+
+            SettingsSectionLabel(text: "Health")
+            SettingsCard {
+                HStack {
+                    LabeledRow(
+                        label: "Health check",
+                        value: health?.summary ?? "Not tested yet"
+                    )
+                }
+                .padding(.horizontal, Theme.Space.md)
+                .padding(.vertical, Theme.Space.sm)
+                SettingsDivider()
+                Button {
+                    testConnection()
+                } label: {
+                    HStack(spacing: Theme.Space.xs) {
+                        if isTesting { ProgressView() }
+                        Text(isTesting ? "Testing…" : "Test connection")
+                    }
+                }
+                .buttonStyle(SecondaryButtonStyle())
+                .disabled(isTesting || savedRelayURL == nil)
+                .padding(Theme.Space.sm)
+            }
+            SettingsFooter(text: "Asks the relay for its health endpoint: reachability, round-trip time and protocol version. Nothing about your identity is sent.")
+
+            SettingsSectionLabel(text: "Invite someone")
+            SettingsCard {
+                Button {
+                    showInvite = true
+                } label: {
+                    Label("Share this relay", systemImage: "qrcode")
+                }
+                .buttonStyle(SecondaryButtonStyle())
+                .disabled(savedRelayURL == nil)
+                .padding(Theme.Space.sm)
+            }
+            SettingsFooter(text: "Show a QR code with this relay's address. A friend scans it from Add contact to join the same relay — no typing, no accounts.")
+
             relayIdentitySection
         }
         .navigationTitle("Relay")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             relayURL = store.setting("relay.url") ?? ""
+            backupText = MessageService.backupRelayURLs(store: store).joined(separator: "\n")
+        }
+        .sheet(isPresented: $showInvite) {
+            if let url = savedRelayURL {
+                RelayInviteView(relayURL: url)
+            }
         }
         .confirmationDialog(
             "Reset relay identity pin?",
@@ -626,6 +746,47 @@ struct RelaySettingsView: View {
         let trimmed = relayURL.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty { return true } // clearing is valid — disconnect
         return RelayURL.normalize(trimmed) != nil
+    }
+
+    /// The relay currently saved in settings (what Test / Invite operate on).
+    private var savedRelayURL: String? {
+        store.setting("relay.url").flatMap { RelayURL.normalize($0)?.baseURL }
+    }
+
+    private func testConnection() {
+        guard let urlString = savedRelayURL, let url = URL(string: urlString) else { return }
+        isTesting = true
+        health = nil
+        Task { @MainActor in
+            let result = await RelayHealthProbe.probe(baseURL: url)
+            health = result
+            isTesting = false
+            Haptics.selection()
+        }
+    }
+
+    /// Entries typed in the backup text field, split on newlines/commas.
+    private var parsedBackups: [String] {
+        backupText
+            .split(whereSeparator: { $0 == "\n" || $0 == "," || $0 == ";" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private var invalidBackups: [String] {
+        parsedBackups.filter { RelayURL.normalize($0) == nil }
+    }
+
+    private func saveBackups() {
+        let normalized = parsedBackups.compactMap { RelayURL.normalize($0)?.baseURL }
+        let unique = normalized.reduce(into: [String]()) { acc, url in
+            if !acc.contains(url) { acc.append(url) }
+        }
+        let data = (try? JSONEncoder().encode(unique)) ?? Data()
+        store.setSetting(SettingKey.relayBackups, unique.isEmpty ? nil : String(data: data, encoding: .utf8))
+        backupText = unique.joined(separator: "\n")
+        messages.restartRelay()
+        Haptics.selection()
     }
 
     private func save() {

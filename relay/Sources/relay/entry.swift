@@ -14,7 +14,10 @@ enum RelayEntryPoint {
             exit(healthy ? 0 : 1)
         }
         if handleMaintenanceCommand() { return }
-        let env = try Environment.detect()
+        // `--node` is ours (NodeMode), not a Vapor command: strip it before
+        // Vapor parses the command line.
+        let arguments = CommandLine.arguments.filter { $0 != "--node" }
+        let env = try Environment.detect(arguments: arguments)
         let app = try await Application.make(env)
         do {
             try await configure(app)
@@ -83,7 +86,15 @@ enum RelayEntryPoint {
            let level = Logger.Level(rawValue: raw) {
             app.logger.logLevel = level
         }
-        let services = try RelayServices(config: RelayConfig.fromEnvironment(), logger: app.logger)
+        var config = RelayConfig.fromEnvironment()
+        let nodeMode = NodeMode.isEnabled
+        if nodeMode {
+            NodeMode.applyDefaults(&config)
+        }
+        let services = try RelayServices(config: config, logger: app.logger)
+        if nodeMode {
+            NodeMode.printBanner(services: services)
+        }
         // The body cap stays at Vapor's small default: every route except the
         // blob upload receives a few hundred bytes, and PUT /blob streams its
         // body itself (see Routes.swift) under RELAY_MAX_BLOB_BYTES. Raising

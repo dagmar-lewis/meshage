@@ -183,15 +183,20 @@ final class IdentityManager: ObservableObject {
     }
 
     /// Contact card from current identity + settings.
-    func contactCard(endpoints: [Endpoint], relayURL: String?, tailscaleInvite: String?) -> ContactCard {
+    func contactCard(endpoints: [Endpoint], relayURL: String?, tailscaleInvite: String?, relayURLs: [String] = []) -> ContactCard {
         let trimmedBio = bio.trimmingCharacters(in: .whitespacesAndNewlines)
+        var ordered: [String] = []
+        for url in ([relayURL].compactMap { $0 } + relayURLs) where !ordered.contains(url) {
+            ordered.append(url)
+        }
         return ContactCard(
             pub: bundle.base64,
             alias: alias.isEmpty ? "Anonymous" : alias,
-            relay: relayURL,
+            relay: relayURL ?? ordered.first,
             endpoints: endpoints,
             tailscaleInvite: tailscaleInvite,
-            bio: trimmedBio.isEmpty ? nil : String(trimmedBio.prefix(140))
+            bio: trimmedBio.isEmpty ? nil : String(trimmedBio.prefix(140)),
+            relays: ordered.count > 1 ? ordered : nil
         )
     }
 

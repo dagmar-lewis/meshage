@@ -64,7 +64,7 @@ final class BlobService: ObservableObject {
 
     /// Fetch, verify, decrypt, and cache an attachment. Returns the local file
     /// URL, or nil on failure (surface as a retryable placeholder in UI).
-    func fetchAndStore(_ meta: AttachmentMeta, peer: IdentityPublicBundle) async -> URL? {
+    func fetchAndStore(_ meta: AttachmentMeta, peer: IdentityPublicBundle?) async -> URL? {
         let local = Self.localURL(for: meta.blobID)
         if FileManager.default.fileExists(atPath: local.path) {
             downloaded.insert(meta.blobID)
@@ -97,9 +97,12 @@ final class BlobService: ObservableObject {
     /// The attachment's content key: the random one sealed inside the
     /// announcement when present, else the legacy derivation from the pairwise
     /// static secret (attachments sent before random keys existed).
-    static func contentKey(for meta: AttachmentMeta, identity: any IdentityProviding, peer: IdentityPublicBundle) throws -> SymmetricKey {
+    static func contentKey(for meta: AttachmentMeta, identity: any IdentityProviding, peer: IdentityPublicBundle?) throws -> SymmetricKey {
         if let key = meta.key.flatMap(BlobCrypto.contentKey(base64:)) {
             return key
+        }
+        guard let peer else {
+            throw MeshCoreError.cryptoFailure("legacy attachment without a peer identity")
         }
         return try identity.agreementSource.blobKey(with: peer, blobID: meta.blobID)
     }
