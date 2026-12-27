@@ -215,6 +215,68 @@ public struct DeviceLinkInvite: Codable, Sendable, Equatable {
     }
 }
 
+/// One message in a history backfill sent to a newly linked device.
+public struct SyncedMessage: Codable, Sendable, Equatable {
+    /// Canonical message id (shared across devices).
+    public var id: String
+    /// Sender's account routing id (hex).
+    public var sender: String
+    /// Sending device routing id when it differed from the account id.
+    public var senderDevice: String?
+    public var seq: Int
+    public var ts: Double
+    /// App message kind raw value ("text", "attachment").
+    public var kind: String
+    public var text: String?
+    public var attachmentJSON: String?
+    /// "in" | "out"
+    public var direction: String
+    public var state: String
+    public var replyTo: String?
+    public var editedAt: Double?
+    public var deletedAt: Double?
+    public var expiresAt: Double?
+
+    public init(
+        id: String, sender: String, senderDevice: String? = nil, seq: Int, ts: Double,
+        kind: String, text: String? = nil, attachmentJSON: String? = nil,
+        direction: String, state: String, replyTo: String? = nil,
+        editedAt: Double? = nil, deletedAt: Double? = nil, expiresAt: Double? = nil
+    ) {
+        self.id = id
+        self.sender = sender
+        self.senderDevice = senderDevice
+        self.seq = seq
+        self.ts = ts
+        self.kind = kind
+        self.text = text
+        self.attachmentJSON = attachmentJSON
+        self.direction = direction
+        self.state = state
+        self.replyTo = replyTo
+        self.editedAt = editedAt
+        self.deletedAt = deletedAt
+        self.expiresAt = expiresAt
+    }
+}
+
+/// `history-sync` payload: a bounded batch of recent messages for one 1:1
+/// conversation (`peer`) or one group (`groupID`), re-sealed from the primary
+/// to a newly linked device over their pairwise ratchet.
+public struct HistorySyncPayload: Codable, Sendable, Equatable {
+    /// Peer account routing id for a 1:1 conversation.
+    public var peer: String?
+    /// Shared group id for a group conversation.
+    public var groupID: String?
+    public var messages: [SyncedMessage]
+
+    public init(peer: String? = nil, groupID: String? = nil, messages: [SyncedMessage]) {
+        self.peer = peer
+        self.groupID = groupID
+        self.messages = messages
+    }
+}
+
 /// `device-link` payload. Three actions:
 /// - `link`: primary → contacts, announcing a newly linked device.
 /// - `revoke`: primary → contacts, withdrawing a linked device.

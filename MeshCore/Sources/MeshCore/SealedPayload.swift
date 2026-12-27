@@ -32,6 +32,8 @@ public struct InnerPayload: Codable, Sendable, Equatable {
         case deviceLinkRequest
         /// Contact list sync to our own linked devices (`contact-sync`).
         case contactSync
+        /// Recent conversation history backfill to a newly linked device.
+        case historySync
         /// The sender's profile changed (alias and/or bio) (`profile`).
         case profile
         /// A kind this build does not know.
@@ -52,6 +54,7 @@ public struct InnerPayload: Codable, Sendable, Equatable {
             case .deviceLink: return "device-link"
             case .deviceLinkRequest: return "device-link-request"
             case .contactSync: return "contact-sync"
+            case .historySync: return "history-sync"
             case .profile: return "profile"
             case let .unknown(raw): return raw
             }
@@ -72,6 +75,7 @@ public struct InnerPayload: Codable, Sendable, Equatable {
             case "device-link": self = .deviceLink
             case "device-link-request": self = .deviceLinkRequest
             case "contact-sync": self = .contactSync
+            case "history-sync": self = .historySync
             case "profile": self = .profile
             default: self = .unknown(rawValue)
             }
@@ -122,6 +126,8 @@ public struct InnerPayload: Codable, Sendable, Equatable {
     public var deviceLinkRequest: DeviceLinkRequest?
     /// Contact list for `.contactSync` (our own linked devices only).
     public var contacts: [SyncedContact]?
+    /// History batch for `.historySync` (newly linked device only).
+    public var history: HistorySyncPayload?
     /// Present on payloads sent from a linked (secondary) device: the primary's
     /// signed authorization, so receivers who missed `device-link` can verify
     /// and register the device on first contact.
@@ -134,7 +140,7 @@ public struct InnerPayload: Codable, Sendable, Equatable {
         case kind, text, attachment, receipt, endpoints, replyTo
         case reaction, delete, edit, handoff, disappear, group, profile
         case groupID, groupMessageID
-        case deviceLink, deviceLinkRequest, contacts, deviceDelegation, syncPeer
+        case deviceLink, deviceLinkRequest, contacts, deviceDelegation, syncPeer, history
     }
 
     public init(text: String) {
@@ -207,6 +213,11 @@ public struct InnerPayload: Codable, Sendable, Equatable {
         self.contacts = contacts
     }
 
+    public init(history: HistorySyncPayload) {
+        self.kind = .historySync
+        self.history = history
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         kind = Kind(rawValue: try container.decode(String.self, forKey: .kind))
@@ -227,6 +238,7 @@ public struct InnerPayload: Codable, Sendable, Equatable {
         deviceLink = try container.decodeIfPresent(DeviceLinkPayload.self, forKey: .deviceLink)
         deviceLinkRequest = try container.decodeIfPresent(DeviceLinkRequest.self, forKey: .deviceLinkRequest)
         contacts = try container.decodeIfPresent([SyncedContact].self, forKey: .contacts)
+        history = try container.decodeIfPresent(HistorySyncPayload.self, forKey: .history)
         deviceDelegation = try container.decodeIfPresent(DeviceDelegation.self, forKey: .deviceDelegation)
         syncPeer = try container.decodeIfPresent(String.self, forKey: .syncPeer)
     }
@@ -251,6 +263,7 @@ public struct InnerPayload: Codable, Sendable, Equatable {
         try container.encodeIfPresent(deviceLink, forKey: .deviceLink)
         try container.encodeIfPresent(deviceLinkRequest, forKey: .deviceLinkRequest)
         try container.encodeIfPresent(contacts, forKey: .contacts)
+        try container.encodeIfPresent(history, forKey: .history)
         try container.encodeIfPresent(deviceDelegation, forKey: .deviceDelegation)
         try container.encodeIfPresent(syncPeer, forKey: .syncPeer)
     }

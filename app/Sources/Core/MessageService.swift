@@ -1657,7 +1657,9 @@ final class MessageService: ObservableObject {
             return true
         }
         if payload.kind == .deviceLink, let link = payload.deviceLink, link.action == .welcome {
-            await handleDeviceLinkWelcome(link, senderBundle: senderBundle, senderRoutingID: senderRoutingID)
+            await handleDeviceLinkWelcome(
+                link, senderBundle: senderBundle, senderRoutingID: senderRoutingID, envelope: envelope
+            )
             return true
         }
         // A linked device proves itself on its payloads: if the delegation
@@ -1927,6 +1929,23 @@ final class MessageService: ObservableObject {
             await persistRatchetAdvance(conv: conv, newWatermark: newWatermark, newChain: newChain)
             if sender.isOwnDevice {
                 store.applySyncedContacts(payload.contacts ?? [])
+            }
+            return true
+        }
+
+        // History backfill for a newly linked device: import the batch into
+        // the matching conversation (peer account id for 1:1, group id for
+        // groups). Only accepted from our own device.
+        if payload.kind == .historySync, let history = payload.history {
+            await persistRatchetAdvance(conv: conv, newWatermark: newWatermark, newChain: newChain)
+            if sender.isOwnDevice {
+                if let groupID = history.groupID, !groupID.isEmpty {
+                    if let groupConv = store.groupConversation(groupID: groupID) {
+                        _ = store.importSyncedHistory(convID: groupConv.id, messages: history.messages)
+                    }
+                } else if let peer = history.peer, let peerConv = store.conversation(peerRoutingID: peer) {
+                    _ = store.importSyncedHistory(convID: peerConv.id, messages: history.messages)
+                }
             }
             return true
         }
@@ -3438,9 +3457,39 @@ final class MessageService: ObservableObject {
             _ = await sendControlToDevice(InnerPayload(group: info), device: newDevice)
         }
 
-        // 4. Tell every capable contact (and our other devices) about it.
+        // 4. Backfill recent conversation history (1:1 + groups) so the new
+        //    device opens with the timeline instead of an empty screen.
+        await sendHistoryToDevice(newDevice)
+
+        // 5. Tell every capable contact (and our other devices) about it.
         await announceDeviceLink(DeviceLinkPayload(action: .link, delegation: delegation), excluding: newDevice.routingID)
         return true
+    }
+
+    /// Re-seal recent history of every conversation to a newly linked device,
+    /// batched over their pairwise ratchet (after welcome + contacts + groups).
+    private func sendHistoryToDevice(_ device: AccountDevice) async {
+        let batchSize = 40
+        for conv in store.conversations where !conv.isHidden {
+            let synced = store.historyForSync(convID: conv.id, limit: 200)
+            guard !synced.isEmpty else { continue }
+            let isGroup = conv.isGroup
+            let groupID = conv.groupID ?? ""
+            if isGroup && groupID.isEmpty { continue }
+            let peer = conv.peerRoutingID
+            var index = 0
+            while index < synced.count {
+                let end = min(index + batchSize, synced.count)
+                let batch = Array(synced[index..<end])
+                let payload = InnerPayload(history: HistorySyncPayload(
+                    peer: isGroup ? nil : peer,
+                    groupID: isGroup ? groupID : nil,
+                    messages: batch
+                ))
+                _ = await sendControlToDevice(payload, device: device)
+                index = end
+            }
+        }
     }
 
     /// Reflect our own linked-device list into every group's member entry (the
@@ -3600,7 +3649,7 @@ final class MessageService: ObservableObject {
     /// the pending invite, install the account binding, account devices,
     /// relays and contacts, then reconnect as the linked device.
     private func handleDeviceLinkWelcome(
-        _ link: DeviceLinkPayload, senderBundle: IdentityPublicBundle, senderRoutingID: String
+        _ link: DeviceLinkPayload, senderBundle: IdentityPublicBundle, senderRoutingID: String, envelope: Envelope
     ) async {
         guard link.action == .welcome,
               link.delegation.verify(),
@@ -3646,6 +3695,14 @@ final class MessageService: ObservableObject {
         store.applySyncedContacts(link.contacts ?? [])
         store.setSetting(Self.outgoingLinkKey, nil)
         restartRelay()
+        // Settle the welcome's ratchet position on the hidden row so the
+        // payloads that follow (group info, history batches) chain cleanly.
+        if let session = try? identity.session(with: senderBundle, context: senderRoutingID),
+           let ratchet = store.ensureRatchetConversation(peerRoutingID: senderRoutingID) {
+            let seq = envelope.seq ?? 1
+            let advanced = advanceWatermark(conv: ratchet, upto: seq, session: session)
+            await persistRatchetAdvance(conv: ratchet, newWatermark: advanced.watermark, newChain: advanced.chain)
+        }
     }
 
     /// Secondary device side: ask the primary to revoke this device, then wipe

@@ -1604,6 +1604,12 @@ bundle.
   revoked device).
 - **`contact-sync` payload** (`contacts: [SyncedContact]`) — primary → own
   linked devices after adding/accepting a contact.
+- **`history-sync` payload** (`HistorySyncPayload {peer?, groupID?,
+  messages: [SyncedMessage]}`) — primary → newly linked device, batched over
+  their pairwise ratchet after welcome/contacts/groups: recent visible
+  messages (canonical id, sender account + device, direction, state, text or
+  attachment metadata, reply/edit fields). Receivers insert missing rows
+  (`INSERT` by canonical id, existing rows untouched).
 - **Payload fields** — `deviceDelegation` rides on payloads sent from a linked
   device so receivers can verify + register it on first contact;
   `syncPeer` names the 1:1 conversation peer on self-sync copies (own linked

@@ -284,6 +284,83 @@ final class LinkedDeviceTests: XCTestCase {
         }
     }
 
+    // MARK: History backfill
+
+    @MainActor
+    func testNewLinkedDeviceGetsHistoryFromBeforeLinking() async throws {
+        let relay = try makeRelay("https://relay-d6.test")
+        let alice = makeDevice([relay], home: relay, alias: "Alice")
+        let bob = makeDevice([relay], home: relay, alias: "Bob")
+        let ipad = makeDevice([relay], home: relay, alias: "iPad")
+        alice.addContact(bob)
+        bob.addContact(alice)
+        alice.start(); bob.start()
+        try await connected([alice, bob])
+        let aliceConv = alice.convID(with: bob)
+        let bobConv = bob.convID(with: alice)
+
+        // History before any linked device exists: one sent, one received.
+        await alice.messages.send(convID: aliceConv, text: "before link outgoing")
+        try await waitUntil("bob receives pre-link message") {
+            bob.incoming(from: alice).contains { $0.text == "before link outgoing" }
+        }
+        await bob.messages.send(convID: bobConv, text: "before link reply")
+        try await waitUntil("alice receives pre-link reply") {
+            alice.incoming(from: bob).contains { $0.text == "before link reply" }
+        }
+        let preLinkOutgoing = try XCTUnwrap(alice.outgoing(to: bob).first { $0.text == "before link outgoing" })
+        let preLinkIncoming = try XCTUnwrap(alice.incoming(from: bob).first { $0.text == "before link reply" })
+
+        // A group created before linking, with one message.
+        let created = await alice.messages.createGroup(name: "Old Group", memberRoutingIDs: [bob.routingID])
+        let groupConvID = try XCTUnwrap(created)
+        let groupID = try XCTUnwrap(alice.store.conversation(id: groupConvID)?.groupID)
+        try await waitUntil("bob has the pre-link group") { bob.store.groupConversation(groupID: groupID) != nil }
+        let bobGroupID = try XCTUnwrap(bob.store.groupConversation(groupID: groupID)?.id)
+        await alice.messages.send(convID: groupConvID, text: "before link group")
+        try await waitUntil("bob receives the pre-link group message") {
+            bob.store.messages(in: bobGroupID).contains { $0.text == "before link group" }
+        }
+
+        // Link the iPad afterwards.
+        let invite = try XCTUnwrap(alice.messages.createDeviceLinkInvite(label: "iPad"))
+        _ = await ipad.messages.submitDeviceLinkRequest(invite: invite, label: "iPad")
+        try await waitUntil("pending request") { alice.messages.pendingDeviceLinkRequest != nil }
+        let request = try XCTUnwrap(alice.messages.pendingDeviceLinkRequest)
+        let approved = await alice.messages.approveDeviceLinkRequest(request)
+        XCTAssertTrue(approved)
+        try await waitUntil("ipad is linked") { ipad.identity.isLinkedDevice }
+
+        // The iPad gets the pre-link 1:1 history with directions and ids intact.
+        let ipadConv = try XCTUnwrap(ipad.store.conversation(peerRoutingID: bob.routingID)?.id)
+        try await waitUntil("ipad receives 1:1 history backfill") {
+            let texts = Set(ipad.store.messages(in: ipadConv).map(\.text))
+            return texts.contains("before link outgoing") && texts.contains("before link reply")
+        }
+        let synced = ipad.store.messages(in: ipadConv)
+        XCTAssertEqual(synced.filter { $0.text == "before link outgoing" }.first?.direction, "out")
+        XCTAssertEqual(synced.filter { $0.text == "before link reply" }.first?.direction, "in")
+        XCTAssertEqual(synced.first { $0.text == "before link outgoing" }?.id, preLinkOutgoing.id)
+        XCTAssertEqual(synced.first { $0.text == "before link reply" }?.id, preLinkIncoming.id)
+        XCTAssertEqual(synced.filter { $0.kind == .text }.count, 2, "no duplicate rows from backfill")
+
+        // And the pre-link group history.
+        let ipadGroupID = try XCTUnwrap(ipad.store.groupConversation(groupID: groupID)?.id)
+        try await waitUntil("ipad receives group history backfill") {
+            ipad.store.messages(in: ipadGroupID).contains { $0.text == "before link group" }
+        }
+        let groupCopy = try XCTUnwrap(ipad.store.messages(in: ipadGroupID).first { $0.text == "before link group" })
+        XCTAssertTrue(groupCopy.isOutgoing)
+        XCTAssertEqual(groupCopy.senderRoutingID, alice.routingID)
+
+        // Live messages after linking append without duplicates.
+        await alice.messages.send(convID: aliceConv, text: "after link")
+        try await waitUntil("ipad gets the post-link message") {
+            ipad.store.messages(in: ipadConv).contains { $0.text == "after link" }
+        }
+        XCTAssertEqual(ipad.store.messages(in: ipadConv).filter { $0.kind == .text }.count, 3)
+    }
+
     // MARK: Revocation
 
     @MainActor

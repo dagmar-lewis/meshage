@@ -206,6 +206,84 @@ extension ChatStore {
         }
     }
 
+    // MARK: History backfill (newly linked device)
+
+    /// Recent visible messages of one conversation in a form a newly linked
+    /// device can import (newest `limit`, returned oldest first). Deleted rows
+    /// and local-only notices are skipped.
+    func historyForSync(convID: String, limit: Int = 200) -> [SyncedMessage] {
+        let rows = (try? database.dbWriter.read { db -> [Message] in
+            try Message.fetchAll(db, sql: """
+                SELECT * FROM message
+                WHERE conv = ? AND kind IN ('text', 'attachment') AND deletedAt IS NULL
+                ORDER BY ts DESC, seq DESC
+                LIMIT ?
+                """, arguments: [convID, limit])
+        }) ?? []
+        return rows.reversed().map { message in
+            SyncedMessage(
+                id: message.id,
+                sender: message.senderRoutingID,
+                senderDevice: message.senderDeviceRoutingID,
+                seq: message.seq,
+                ts: message.ts,
+                kind: message.kind.rawValue,
+                text: message.text,
+                attachmentJSON: message.attachmentJSON,
+                direction: message.direction,
+                state: message.state,
+                replyTo: message.replyTo,
+                editedAt: message.editedAt,
+                deletedAt: message.deletedAt,
+                expiresAt: message.expiresAt
+            )
+        }
+    }
+
+    /// Import a history batch into a conversation on a newly linked device.
+    /// Existing rows (same canonical id) are left untouched. Returns the number
+    /// of inserted rows.
+    @discardableResult
+    func importSyncedHistory(convID: String, messages: [SyncedMessage]) -> Int {
+        guard !messages.isEmpty else { return 0 }
+        var inserted = 0
+        var maxTs: Double = 0
+        _ = try? database.dbWriter.write { db in
+            for item in messages {
+                maxTs = max(maxTs, item.ts)
+                guard try Message.fetchOne(db, key: item.id) == nil else { continue }
+                let kind = Message.Kind(rawValue: item.kind) ?? .text
+                var message = Message(
+                    id: item.id,
+                    conv: convID,
+                    senderRoutingID: item.sender,
+                    seq: item.seq,
+                    ts: item.ts,
+                    kind: kind,
+                    text: item.text,
+                    attachmentJSON: item.attachmentJSON,
+                    callJSON: nil,
+                    direction: item.direction,
+                    state: item.state,
+                    receivedAt: Date().timeIntervalSince1970,
+                    replyTo: item.replyTo,
+                    editedAt: item.editedAt,
+                    deletedAt: item.deletedAt,
+                    expiresAt: item.expiresAt,
+                    wireID: nil,
+                    senderDeviceRoutingID: item.senderDevice
+                )
+                try message.save(db)
+                inserted += 1
+            }
+            if inserted > 0, var conv = try Conversation.fetchOne(db, key: convID) {
+                conv.lastMessageAt = max(conv.lastMessageAt, maxTs / 1000)
+                try conv.save(db)
+            }
+        }
+        return inserted
+    }
+
     // MARK: Unlink wipe
 
     /// Remove every local account row (contacts, conversations, messages,

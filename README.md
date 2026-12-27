@@ -30,7 +30,8 @@ peers.
   connected and pulled); **linked devices** (delegated companion devices with
   primary-signed `DeviceDelegation`s, QR pairing with approval, per-device
   fan-out + self-sync copies, receipt propagation across devices, group
-  fan-out to members' devices, revocation/unlink); relay identity pinning and
+  fan-out to members' devices, revocation/unlink, bounded history backfill
+  for newly linked devices); relay identity pinning and
   proof of work; **local
   full-text message search**; **App Lock** (Face ID / passcode gate) and an
   app-switcher privacy cover; in-app **relay health check** and **relay invite

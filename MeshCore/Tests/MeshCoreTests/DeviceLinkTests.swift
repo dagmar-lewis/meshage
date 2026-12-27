@@ -138,6 +138,20 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertTrue(Capability.current.contains(Capability.deviceLink))
     }
 
+    func testHistorySyncPayloadRoundTrips() throws {
+        let msg = SyncedMessage(
+            id: "m1", sender: "abc", senderDevice: "def", seq: 3, ts: 1234.5,
+            kind: "text", text: "hi", attachmentJSON: nil, direction: "in", state: "delivered",
+            replyTo: "m0", editedAt: nil, deletedAt: nil, expiresAt: nil
+        )
+        let payload = InnerPayload(history: HistorySyncPayload(peer: "peer1", messages: [msg]))
+        let decoded = try roundTrip(payload)
+        XCTAssertEqual(decoded.kind, .historySync)
+        XCTAssertEqual(decoded.history, payload.history)
+        let groupPayload = InnerPayload(history: HistorySyncPayload(groupID: "g1", messages: [msg]))
+        XCTAssertEqual(try roundTrip(groupPayload).history?.groupID, "g1")
+    }
+
     func testDeviceLinkInviteCodecRoundTrips() throws {
         let primary = SoftwareIdentityKeystore()
         let invite = DeviceLinkInvite(

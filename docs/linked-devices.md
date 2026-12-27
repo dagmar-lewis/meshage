@@ -36,6 +36,9 @@ unchanged; conversations, safety numbers and contact cards stay keyed to it.
    - updates its own member entry in every group (adding the new device to the
      group's member delegation list) and re-sends `group-info` to members,
    - sends the existing groups' `group-info` to the new device,
+   - backfills recent history (`history-sync` batches: last 200 visible
+     messages per conversation, up to 40 per payload, re-sealed to the new
+     device) for 1:1 threads and groups,
    - announces the device to every contact (`device-link` action `link`) and to
      its own other devices.
 4. **New device:** validates the welcome against the pending invite, stores
@@ -73,9 +76,11 @@ unchanged; conversations, safety numbers and contact cards stay keyed to it.
 
 ## Limits (by design, for now)
 
-- **History before linking** stays on the device that had it. A newly linked
-  device starts with the contact list, existing groups (membership) and all
-  messages from the moment it is linked onward.
+- **History backfill is bounded** — the last 200 visible messages per
+  conversation (text + attachment metadata, edits, replies) are copied to a
+  newly linked device; older messages and reactions on old messages stay on
+  the primary. Attachments sent before linking download only if their relay
+  blob is still present on the account relay.
 - **Calls** ring the primary device only (signaling targets the account's
   primary device). Group calls are not supported.
 - **Older contacts** whose cards do not advertise `devices-1` only reach the
