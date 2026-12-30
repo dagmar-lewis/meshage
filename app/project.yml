@@ -46,7 +46,7 @@ targets:
         MeshageKeychainGroup: "$(AppIdentifierPrefix)app.meshage.shared"
         MeshageAppGroup: group.app.meshage
         CFBundleShortVersionString: "0.1.0"
-        CFBundleVersion: "2026122701"
+        CFBundleVersion: "2026123001"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -113,6 +113,9 @@ targets:
         CFBundleDisplayName: Meshage
         MeshageKeychainGroup: "$(AppIdentifierPrefix)app.meshage.shared"
         MeshageAppGroup: group.app.meshage
+        # Must match the containing app (App Store Connect validation).
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "2026123001"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.service
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).NotificationService"
